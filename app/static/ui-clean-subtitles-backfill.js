@@ -86,16 +86,23 @@
     const added=[addBulkButton(),addBackfillBlock()].some(Boolean);
     if(added)refreshAvailability();
   }
-  // Settings are saved without a page reload; re-check availability when Library/Settings opens.
-  if(typeof window.showPane==='function'&&!window.showPane.fsCleanSubsBackfill){
-    const original=window.showPane;
-    window.showPane=function(name,...rest){
-      const out=original.call(this,name,...rest);
-      if(name==='library'||name==='settings')refreshAvailability();
+  // Settings are saved without a page reload: re-check availability after a save and
+  // whenever Library/Settings opens.
+  function wrapOnce(name,after){
+    const original=window[name];
+    if(typeof original!=='function'||original.fsCleanSubsBackfill)return;
+    const wrapped=function(...args){
+      const out=original.apply(this,args);
+      Promise.resolve(out).finally(()=>after(...args));
       return out;
     };
-    window.showPane.fsCleanSubsBackfill=true;
+    wrapped.fsCleanSubsBackfill=true;
+    window[name]=wrapped;
   }
-  const start=()=>{install();new MutationObserver(()=>install()).observe(document.body,{childList:true,subtree:true})};
+  function wrapHooks(){
+    wrapOnce('showPane',name=>{if(name==='library'||name==='settings')refreshAvailability()});
+    wrapOnce('saveSettings',()=>refreshAvailability());
+  }
+  const start=()=>{wrapHooks();install();new MutationObserver(()=>install()).observe(document.body,{childList:true,subtree:true})};
   if(document.body)start();else document.addEventListener('DOMContentLoaded',start);
 })();
