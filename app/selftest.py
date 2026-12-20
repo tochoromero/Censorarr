@@ -661,6 +661,41 @@ def clean_subtitles_awaiting_review_tests():
     print('Clean subtitles job declines titles awaiting review: PASS')
 
 
+def clean_subtitles_start_gate_tests():
+    """A gated subtitles-only job waits without blocking other manual jobs or being dropped."""
+    with tempfile.TemporaryDirectory(prefix='censorarr-queue-') as td:
+        saved = pc.MANUAL_QUEUE
+        pc.MANUAL_QUEUE = Path(td) / 'manual_queue.json'
+        try:
+            queue = [{'id': '1', 'path': '/m/A.mkv', 'mode': 'clean-subtitles'},
+                     {'id': '2', 'path': '/m/B.mkv', 'mode': 'clean-subtitles'},
+                     {'id': '3', 'path': '/m/C.mkv', 'mode': 'process'}]
+            pc.MANUAL_QUEUE.write_text(json.dumps(queue))
+            assert pc.pop_manual_job()['id'] == '1'
+            assert pc.pop_manual_job(skip_modes={'clean-subtitles'})['id'] == '3'
+            assert json.loads(pc.MANUAL_QUEUE.read_text()) == queue  # nothing dropped
+            pc.MANUAL_QUEUE.write_text(json.dumps(queue[:2]))
+            assert pc.pop_manual_job(skip_modes={'clean-subtitles'}) is None
+        finally:
+            pc.MANUAL_QUEUE = saved
+    # Only the Plex playback rule applies: the processing schedule does not hold these manual jobs.
+    outside = {'processing_schedule': {'enabled': True, 'start': '00:00', 'end': '00:00', 'days': []},
+               'plex_activity': {'pause_when_streaming': False}}
+    assert not integrations.processing_gate(outside)[0]
+    assert pc.clean_subtitles_start_gate(outside)[0]
+    saved_sessions = integrations.plex_active_sessions
+    integrations.plex_active_sessions = lambda _cfg: [{'title': 'Movie', 'state': 'playing'}]
+    try:
+        playing = {**outside, 'plex_activity': {'pause_when_streaming': True}}
+        allowed, gate, extra = pc.clean_subtitles_start_gate(playing)
+        assert not allowed and gate == 'plex-active' and extra['sessions'], (allowed, gate, extra)
+        integrations.plex_active_sessions = lambda _cfg: [{'title': 'Movie', 'state': 'paused'}]
+        assert pc.clean_subtitles_start_gate(playing)[0]
+    finally:
+        integrations.plex_active_sessions = saved_sessions
+    print('Clean subtitles start gate (Plex playback only, no queue stall): PASS')
+
+
 def clean_subtitles_state_tests():
     """A subtitles-only remux keeps the file's existing completion record valid."""
     rec = {'status': 'clean-subtitles-applied', 'masks': 3}
@@ -1010,6 +1045,7 @@ def main():
     clean_subtitle_placement_tests(matcher)
     clean_subtitles_mp4_job_tests(matcher)
     clean_subtitles_state_tests()
+    clean_subtitles_start_gate_tests()
     clean_subtitles_awaiting_review_tests()
     pipeline_clean_subtitle_tests(matcher)
     review_clean_subtitle_tests(matcher)

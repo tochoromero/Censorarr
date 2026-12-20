@@ -2404,9 +2404,18 @@ def clear_cancelled(path: Path) -> None:
     if str(path) in data:
         data.pop(str(path), None); _write_json(CANCELLED_FILE, data)
 
-def pop_manual_job() -> dict | None:
+def pop_manual_job(skip_modes: Iterable[str] = ()) -> dict | None:
+    """Return the first queued manual job whose mode is not in ``skip_modes`` (it stays queued)."""
     q = _read_json(MANUAL_QUEUE, [])
-    return q[0] if isinstance(q, list) and q else None
+    if not isinstance(q, list):
+        return None
+    skip = set(skip_modes)
+    return next((job for job in q if str(job.get("mode", "process")) not in skip), None)
+
+def clean_subtitles_start_gate(cfg: dict) -> tuple[bool, str, dict]:
+    """Start rule for subtitles-only jobs: only the Plex playback rule, not the processing schedule."""
+    return integ.plex_playback_gate(cfg)
+
 
 def remove_manual_job(job_id: str) -> None:
     q = _read_json(MANUAL_QUEUE, [])
@@ -2751,13 +2760,15 @@ def daemon(cfg: dict, args: argparse.Namespace) -> None:
         # Manual jobs have priority and can run even while automatic processing is paused.
         job = pop_manual_job()
         if job and str(job.get("mode", "")) == CLEAN_SUBTITLES_MODE:
-            # Subtitles-only jobs are often queued in bulk (backfill), so unlike a single
-            # explicit Process they follow the automatic start rules (schedule, Plex playback).
-            allowed, gate_reason, gate_extra = integ.processing_gate(cfg)
+            # Subtitles-only jobs wait while Plex is playing, like other jobs. While they wait,
+            # other manual jobs queued behind them still run; the waiting jobs stay queued.
+            allowed, gate_reason, gate_extra = clean_subtitles_start_gate(cfg)
             if not allowed:
-                update_heartbeat("blocked", None, gate=gate_reason, **gate_extra)
-                time.sleep(5)
-                continue
+                job = pop_manual_job(skip_modes={CLEAN_SUBTITLES_MODE})
+                if job is None:
+                    update_heartbeat("blocked", None, gate=gate_reason, **gate_extra)
+                    time.sleep(5)
+                    continue
         if job:
             jp = Path(str(job.get("path", "")))
             if jp.exists():
