@@ -233,15 +233,20 @@ class WorkerSupervisor:
         # Remove its active entry *before* stopping the worker, otherwise the
         # replacement worker immediately selects it again (and clears cancellation).
         queue = read_json(QUEUE, [])
+        stopped_mode = None
         if isinstance(queue, list):
             for i, item in enumerate(queue):
                 if isinstance(item, dict) and str(item.get("path") or "") == str(current):
+                    stopped_mode = item.get("mode")
                     del queue[i]
                     write_json(QUEUE, queue)
                     break
+        # A stopped subtitles-only job must not mark the title cancelled for automatic
+        # scanning or overwrite its CLEAN audio result; only its subtitle record changes.
+        subtitles_only = stopped_mode == "clean-subtitles"  # pc.CLEAN_SUBTITLES_MODE
 
         p = Path(current)
-        if p.exists():
+        if p.exists() and not subtitles_only:
             try:
                 cancelled = read_json(CANCELLED, {})
                 cancelled[str(p)] = {"fingerprint": pc.fingerprint(p), "cancelled_at": time.time()}
@@ -264,7 +269,11 @@ class WorkerSupervisor:
         except OSError:
             pass
         state = read_json(STATE, {"files": {}})
-        state.setdefault("files", {}).setdefault(str(p), {}).update({"status": "cancelled", "time": time.time()})
+        entry = state.setdefault("files", {}).setdefault(str(p), {})
+        if subtitles_only:
+            entry["clean_subtitle"] = {"status": "cancelled", "time": time.time()}
+        else:
+            entry.update({"status": "cancelled", "time": time.time()})
         write_json(STATE, state)
         write_json(HEARTBEAT, {"timestamp": time.time(), "status": "idle", "current": None, "version": VERSION})
         self.start()
@@ -476,11 +485,23 @@ def queue(_: bool = Depends(auth)):
     return {"items": (q if isinstance(q, list) else []) + waiting_items}
 
 
+def queue_media_job(p: Path, mode: str | None) -> dict:
+    """Queue a per-file job: ``process`` (default) or the subtitles-only ``clean-subtitles``."""
+    mode = str(mode or "process")
+    if mode == pc.CLEAN_SUBTITLES_MODE:
+        reason = pc.clean_subtitle_unavailable_reason(pc.load_config(CONFIG))
+        if reason:
+            raise HTTPException(409, reason)
+    elif mode != "process":
+        raise HTTPException(400, f"Unknown processing mode: {mode}")
+    return queue_process(p, mode=mode)
+
+
 @app.post("/api/process")
 async def process_movie(request: Request, _: bool = Depends(auth)):
     body = await request.json(); p = safe_media_path(str(body.get("path", "")))
     if not p.is_file() or p.suffix.lower() not in {".mkv", ".mp4", ".m4v"}: raise HTTPException(400, "Choose an MKV, MP4, or M4V media file")
-    job = queue_process(p); return {"ok": True, "path": str(p), "job": job}
+    job = queue_media_job(p, body.get("mode")); return {"ok": True, "path": str(p), "job": job}
 
 
 @app.delete("/api/queue/{job_id}")

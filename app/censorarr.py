@@ -2104,6 +2104,42 @@ def clean_subtitles_file(path: Path, cfg: dict, matcher: ProfanityMatcher) -> di
             pass
 
 
+def record_clean_subtitles_state(entry: dict | None, record: dict, *, old_fp: str, new_fp: str, media_type: str) -> dict:
+    """Per-file state entry after a subtitles-only job.
+
+    An existing entry keeps its status (e.g. the CLEAN audio ``applied`` record) and
+    gets the result under ``clean_subtitle``; its fingerprint follows the remuxed file
+    only if it described the file right before the job. A file with no entry gets one
+    without a config signature, so automatic scanning still processes it normally.
+    """
+    if entry:
+        out = {**entry, "clean_subtitle": record}
+        if entry.get("fingerprint") == old_fp:
+            out["fingerprint"] = new_fp
+        return out
+    return {"fingerprint": new_fp, "status": record.get("status"), "media_type": media_type,
+            "time": record.get("time", time.time()), "report": record.get("report"), "clean_subtitle": record}
+
+
+def marker_refresh_after_clean_subtitles(media: Path, cfg: dict, old_fp: str, record: dict) -> None:
+    """Keep a completion marker valid across a subtitles-only remux.
+
+    The remux changes the file's fingerprint; a marker entry that matched the file
+    before the job is moved to the new fingerprint (status and per-feature records
+    untouched) so the scanner does not re-transcribe the title. No marker is created.
+    """
+    if not cfg.get("marker", {}).get("enabled", True) or cfg.get("dry_run", True):
+        return
+    mp = marker_path(media, cfg)
+    data = marker_load(media, cfg)
+    entry = (data.get("files", {}) or {}).get(media.name)
+    if not entry or entry.get("fingerprint") != old_fp:
+        return
+    entry["fingerprint"] = fingerprint(media)
+    entry["clean_subtitle"] = record
+    tmp = mp.with_suffix(mp.suffix + ".tmp"); tmp.write_text(json.dumps(data, indent=2), encoding="utf-8"); os.replace(tmp, mp)
+
+
 _OVERALL_STAGE_SPANS: dict[str, tuple[float, float]] = {
     "processing": (0.0, 0.0),
     "preparing": (0.0, 8.0),
@@ -2332,10 +2368,14 @@ def subtitle_gate(path: Path, probe: dict, cfg: dict, fp: str) -> tuple[str, dic
     return "defer", {"reason": "waiting-for-bazarr", **rec}
 
 
+# Completion statuses where the media file itself changed and Plex should refresh it.
+PLEX_REFRESH_STATUSES = {"applied", "clean-subtitles-applied"}
+
+
 def after_success(path: Path, cfg: dict, status: str, rating: str | None, report: str | None) -> None:
     # Plex only needs a media refresh when the file itself changed. A no-detections completion writes
     # state/marker only and should not cause an unnecessary library refresh.
-    if status == "applied" and cfg.get("plex_activity", {}).get("refresh_after_processing", True):
+    if status in PLEX_REFRESH_STATUSES and cfg.get("plex_activity", {}).get("refresh_after_processing", True):
         try:
             item, _why = plex_item_for(path, cfg)
             key = item.get("ratingKey") if item else None
@@ -2538,6 +2578,43 @@ def daemon(cfg: dict, args: argparse.Namespace) -> None:
         finally:
             update_heartbeat("idle")
 
+    def handle_clean_subtitles(job: dict) -> None:
+        p = Path(str(job.get("path", "")))
+        key = str(p)
+        try:
+            old_fp = fingerprint(p)
+        except OSError:
+            return
+        clear_cancelled(p)
+        QUEUE_ACTIVITY_FILE.touch()
+        update_heartbeat("processing", key, clean_subtitles=True)
+        old = state["files"].get(key)
+        started = time.time()
+        try:
+            result = clean_subtitles_file(p, cfg, matcher)
+            status = str(result.get("status"))
+            record = {"status": status, "time": time.time(), "report": result.get("report"),
+                      "masks": result.get("masks"), "processing_seconds": max(0.0, time.time() - started)}
+            if result.get("reason"):
+                record["reason"] = result["reason"]
+            new_fp = fingerprint(p) if p.exists() else old_fp
+            state["files"][key] = record_clean_subtitles_state(old, record, old_fp=old_fp, new_fp=new_fp,
+                                                               media_type=media_type_for(p, cfg))
+            state_save(state_path, state)
+            if status == "clean-subtitles-applied":
+                marker_refresh_after_clean_subtitles(p, cfg, old_fp, record)
+                after_success(p, cfg, status, (old or {}).get("rating"), result.get("report"))
+        except Exception as exc:
+            logging.exception("FAILED cleaning subtitles %s: %s", p, exc)
+            record = {"status": "error", "error": str(exc), "time": time.time(), "version": VERSION,
+                      "processing_seconds": max(0.0, time.time() - started)}
+            state["files"][key] = record_clean_subtitles_state(old, record, old_fp=old_fp, new_fp=old_fp,
+                                                               media_type=media_type_for(p, cfg))
+            state_save(state_path, state)
+            integ.notify("failed", f"Censorarr clean subtitles failed: {p.name}: {exc}", cfg, {"path": str(p), "error": str(exc)})
+        finally:
+            update_heartbeat("idle")
+
     if args.file:
         handle_one(Path(args.file), force=True)
         return
@@ -2548,12 +2625,21 @@ def daemon(cfg: dict, args: argparse.Namespace) -> None:
     while not STOP:
         # Manual jobs have priority and can run even while automatic processing is paused.
         job = pop_manual_job()
+        if job and str(job.get("mode", "")) == CLEAN_SUBTITLES_MODE:
+            # Subtitles-only jobs are often queued in bulk (backfill), so unlike a single
+            # explicit Process they follow the automatic start rules (schedule, Plex playback).
+            allowed, gate_reason, gate_extra = integ.processing_gate(cfg)
+            if not allowed:
+                update_heartbeat("blocked", None, gate=gate_reason, **gate_extra)
+                time.sleep(5)
+                continue
         if job:
             jp = Path(str(job.get("path", "")))
             if jp.exists():
                 mode = str(job.get("mode", "process"))
                 logging.info("Manual job requested (%s): %s", mode, jp)
                 if mode == "apply-report": handle_review_apply(job)
+                elif mode == CLEAN_SUBTITLES_MODE: handle_clean_subtitles(job)
                 else: handle_one(jp, force=True)
             else:
                 logging.warning("Manual job file no longer exists: %s", jp)

@@ -285,6 +285,43 @@ def clean_subtitles_job_tests(matcher):
     print('Subtitles-only CLEAN subtitle job end to end (MKV): PASS')
 
 
+def clean_subtitles_state_tests():
+    """A subtitles-only remux keeps the file's existing completion record valid."""
+    rec = {'status': 'clean-subtitles-applied', 'masks': 3}
+    # Existing processed entry: status kept, fingerprint follows the remuxed file, result recorded alongside.
+    old = {'fingerprint': '1:1', 'config_signature': 'sig', 'status': 'applied', 'report': 'a.txt', 'rating': 'R'}
+    new = pc.record_clean_subtitles_state(old, rec, old_fp='1:1', new_fp='2:2', media_type='movie')
+    assert new == {**old, 'fingerprint': '2:2', 'clean_subtitle': rec}, new
+    # A stale entry (file changed since) is not revalidated.
+    new = pc.record_clean_subtitles_state(old, rec, old_fp='9:9', new_fp='2:2', media_type='movie')
+    assert new['fingerprint'] == '1:1' and new['clean_subtitle'] == rec, new
+    # Never processed: a new entry without a config signature, so the scanner still processes it normally.
+    new = pc.record_clean_subtitles_state(None, rec, old_fp='1:1', new_fp='2:2', media_type='movie')
+    assert new['status'] == 'clean-subtitles-applied' and new['fingerprint'] == '2:2' and 'config_signature' not in new, new
+
+    with tempfile.TemporaryDirectory(prefix='censorarr-marker-') as td:
+        media = Path(td) / 'Movie.mkv'
+        media.write_bytes(b'before')
+        cfg = pc.deep_merge(pc.DEFAULT_CONFIG, {'dry_run': False})
+        old_fp = pc.fingerprint(media)
+        pc.marker_path(media, cfg).write_text(json.dumps({'files': {media.name: {
+            'done': True, 'status': 'applied', 'fingerprint': old_fp, 'features': {'profanity_censoring': {'complete': True}}}}}))
+        media.write_bytes(b'after remux')
+        os.utime(media, ns=(1, 2))
+        assert not pc.marker_matches(media, cfg)
+        pc.marker_refresh_after_clean_subtitles(media, cfg, old_fp, rec)
+        assert pc.marker_matches(media, cfg)
+        entry = pc.marker_load(media, cfg)['files'][media.name]
+        assert entry['status'] == 'applied' and entry['features'] == {'profanity_censoring': {'complete': True}}, entry
+        assert entry['clean_subtitle'] == rec, entry
+        # No marker for an unprocessed file: none is invented.
+        other = Path(td) / 'Other.mkv'; other.write_bytes(b'x')
+        pc.marker_refresh_after_clean_subtitles(other, cfg, 'nope', rec)
+        assert other.name not in pc.marker_load(other, cfg)['files']
+    assert 'clean-subtitles-applied' in pc.PLEX_REFRESH_STATUSES and 'applied' in pc.PLEX_REFRESH_STATUSES
+    print('Subtitles-only state/marker bookkeeping: PASS')
+
+
 def mp4_clean_track_metadata_tests():
     """Regression test for MP4 CLEAN-track naming/validation."""
     with tempfile.TemporaryDirectory(prefix='censorarr-mp4-meta-') as td:
@@ -593,6 +630,7 @@ def main():
     clean_subtitle_mask_tests(matcher)
     clean_subtitle_config_tests()
     clean_subtitles_job_tests(matcher)
+    clean_subtitles_state_tests()
     mp4_clean_track_metadata_tests()
     optional_clean_audio_validation_tests()
     remux_without_clean_audio_tests()
