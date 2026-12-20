@@ -41,6 +41,16 @@
       btn.insertAdjacentElement('afterend',extra);
     });
   }
-  const start=()=>{decorate();new MutationObserver(()=>decorate()).observe(document.body,{childList:true,subtree:true})};
+  // Settings: CLEAN subtitle controls only apply when Subtitle Assist is on.
+  const CLEAN_SUB_IDS=['sCleanSubEnabled','sCleanSubMask','sCleanSubTitle','sCleanSubLang','sCleanSubFirst','sCleanSubDefault'];
+  window.syncCleanSubtitleAvailability=function(){
+    const assist=document.getElementById('sSubEnabled');if(!assist)return;
+    const off=assist.value!=='true';
+    CLEAN_SUB_IDS.forEach(id=>{const el=document.getElementById(id);if(el)el.disabled=off});
+    const hint=document.getElementById('sCleanSubHint');if(hint)hint.hidden=!off;
+  };
+  document.addEventListener('change',ev=>{if(ev.target&&ev.target.id==='sSubEnabled')window.syncCleanSubtitleAvailability()});
+
+  const start=()=>{decorate();window.syncCleanSubtitleAvailability();new MutationObserver(()=>decorate()).observe(document.body,{childList:true,subtree:true})};
   if(document.body)start();else document.addEventListener('DOMContentLoaded',start);
 })();
