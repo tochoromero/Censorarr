@@ -797,9 +797,10 @@ def clean_subtitles_state_tests():
     # A stale entry (file changed since) is not revalidated.
     new = pc.record_clean_subtitles_state(old, rec, old_fp='9:9', new_fp='2:2', media_type='movie')
     assert new['fingerprint'] == '1:1' and new['clean_subtitle'] == rec, new
-    # Never processed: a new entry without a config signature, so the scanner still processes it normally.
+    # Never processed: no top-level status (the title still reads as unprocessed in the Library) and
+    # no config signature, so the scanner still processes it normally.
     new = pc.record_clean_subtitles_state(None, rec, old_fp='1:1', new_fp='2:2', media_type='movie')
-    assert new['status'] == 'clean-subtitles-applied' and new['fingerprint'] == '2:2' and 'config_signature' not in new, new
+    assert new == {'fingerprint': '2:2', 'media_type': 'movie', 'clean_subtitle': rec}, new
 
     with tempfile.TemporaryDirectory(prefix='censorarr-marker-') as td:
         media = Path(td) / 'Movie.mkv'

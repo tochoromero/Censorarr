@@ -132,6 +132,7 @@ There are three ways to start subtitles-only jobs:
 - Can be stopped with **Stop current**.
 - Refreshes Plex afterwards like other jobs, so the new track shows up.
 - Writes its own report (`...-clean-subtitles.json` and `.txt`), so the original CLEAN audio report is not overwritten.
+- Does not change a title's Library status. A title that was never processed still shows as not processed, and the scanner still processes it normally later.
 
 A title that is **awaiting review** is not changed by a subtitles-only job; the job is recorded as declined. Approving the review adds the CLEAN subtitle instead.
 

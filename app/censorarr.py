@@ -2243,16 +2243,16 @@ def record_clean_subtitles_state(entry: dict | None, record: dict, *, old_fp: st
 
     An existing entry keeps its status (e.g. the CLEAN audio ``applied`` record) and
     gets the result under ``clean_subtitle``; its fingerprint follows the remuxed file
-    only if it described the file right before the job. A file with no entry gets one
-    without a config signature, so automatic scanning still processes it normally.
+    only if it described the file right before the job. A file with no entry gets one with
+    no top-level status (it still reads as unprocessed) and no config signature, so
+    automatic scanning still processes it normally.
     """
     if entry:
         out = {**entry, "clean_subtitle": record}
         if entry.get("fingerprint") == old_fp:
             out["fingerprint"] = new_fp
         return out
-    return {"fingerprint": new_fp, "status": record.get("status"), "media_type": media_type,
-            "time": record.get("time", time.time()), "report": record.get("report"), "clean_subtitle": record}
+    return {"fingerprint": new_fp, "media_type": media_type, "clean_subtitle": record}
 
 
 def marker_refresh_after_clean_subtitles(media: Path, cfg: dict, old_fp: str, record: dict) -> None:
