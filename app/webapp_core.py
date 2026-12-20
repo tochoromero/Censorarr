@@ -828,6 +828,7 @@ def settings_payload(cfg: dict) -> dict:
         "subtitle_assist": subtitle,
         "review_mode": cfg.get("review_mode", {}),
         "clean_track": cfg.get("clean_track", {}),
+        "clean_subtitle": cfg.get("clean_subtitle", {}),
         "processing_schedule": cfg.get("processing_schedule", {}),
         "plex_activity": cfg.get("plex_activity", {}),
         "arr_integrations": arrs,
@@ -892,6 +893,21 @@ def _number_into(dst: dict, src: dict, key: str, cast=float, minimum=None, maxim
     if minimum is not None: v = max(minimum, v)
     if maximum is not None: v = min(maximum, v)
     dst[key] = v
+
+
+def clean_subtitle_settings_into(raw: dict, body: dict) -> None:
+    """Merge a Settings ``clean_subtitle`` section into the raw config (strings trimmed,
+    bools coerced, unknown mask styles fall back to asterisks, blank title to the default)."""
+    body = body or {}; cs = raw.setdefault("clean_subtitle", {})
+    _bool_into(cs, body, "enabled")
+    for k in ("title", "language"):
+        if k in body: cs[k] = str(body[k] or "").strip()
+    if "title" in cs and not cs["title"]: cs["title"] = "English - CLEAN"
+    if "language" in cs and not cs["language"]: cs["language"] = "eng"
+    if "mask_style" in body:
+        style = str(body["mask_style"] or "").strip()
+        cs["mask_style"] = style if style in ("asterisks", "first_letter", "remove") else "asterisks"
+    for k in ("make_default", "place_first"): _bool_into(cs, body, k)
 
 
 @app.post("/api/settings")
@@ -1014,6 +1030,7 @@ async def save_settings(request: Request, _: bool = Depends(auth)):
             if k in bct: ct[k]=str(bct[k]).strip()
         for k in ("make_default","place_clean_first","replace_existing_clean","reprocess_existing_clean"):_bool_into(ct,bct,k)
         if not ct.get("title"): ct["title"]="English - CLEAN"
+    if "clean_subtitle" in body: clean_subtitle_settings_into(raw, body.get("clean_subtitle") or {})
     if "processing_schedule" in body: raw["processing_schedule"]=pc.deep_merge(raw.get("processing_schedule",{}),body["processing_schedule"])
     if "plex_activity" in body: raw["plex_activity"]=pc.deep_merge(raw.get("plex_activity",{}),body["plex_activity"])
 
