@@ -139,6 +139,49 @@ def clean_subtitle_mask_tests(matcher):
     print('CLEAN subtitle masking (asterisks, markup, phrases, exceptions, punctuation): PASS')
 
 
+def clean_subtitle_mask_style_tests(matcher):
+    """first_letter keeps each masked word's first letter; remove drops the words and tidies spacing."""
+    masked, masks = sa.mask_srt(SRT_WITH_PROFANITY, matcher, {'mask_style': 'first_letter'})
+    assert masked == (
+        '1\n00:00:01,000 --> 00:00:03,000\n'
+        "Don't be a <i>f******</i> idiot.\n\n"
+        '2\n00:00:04,000 --> 00:00:06,000\n'
+        'Nothing to see here.\n'
+        'Move along.\n\n'
+        '3\n00:00:07,500 --> 00:00:09,000\n'
+        "That's b*** s***, man.\n\n"
+        '4\n00:00:10,000 --> 00:00:12,000\n'
+        "S***! He's f*****' late and the f*****'s cold.\n\n"
+    ), masked
+    assert [m['masked'] for m in masks] == ['f******', 'b*** s***', 'S***', 'f*****', 'f*****'], masks
+    print('CLEAN subtitle mask style first_letter: PASS')
+
+    extra = (
+        '5\n00:00:13,000 --> 00:00:14,000\n'
+        '<i>Shit.</i>\n\n'
+        '6\n00:00:15,000 --> 00:00:16,000\n'
+        '- Fuck!\n'
+        '- Run.\n\n'
+    )
+    masked, masks = sa.mask_srt(SRT_WITH_PROFANITY + extra, matcher, {'mask_style': 'remove'})
+    assert masked == (
+        '1\n00:00:01,000 --> 00:00:03,000\n'
+        "Don't be a idiot.\n\n"
+        '2\n00:00:04,000 --> 00:00:06,000\n'
+        'Nothing to see here.\n'
+        'Move along.\n\n'
+        '3\n00:00:07,500 --> 00:00:09,000\n'
+        "That's, man.\n\n"
+        '4\n00:00:10,000 --> 00:00:12,000\n'
+        "He's late and the cold.\n\n"
+        '5\n00:00:15,000 --> 00:00:16,000\n'
+        '- Run.\n\n'
+    ), masked
+    assert len(masks) == 7 and all(m['masked'] == '' for m in masks), masks
+    assert [m['cue_index'] for m in masks] == [0, 2, 3, 3, 3, 4, 5], masks
+    print('CLEAN subtitle mask style remove (spacing tidied, emptied lines/cues dropped): PASS')
+
+
 def _make_media(path, srt_text=None, clean_audio=False, existing_clean_srt=None):
     """Synthesize a small media file: video, English audio, optional CLEAN audio and English text subtitle."""
     td = path.parent
@@ -628,6 +671,7 @@ def main():
     mute_filter_tests()
     subtitle_tests(matcher)
     clean_subtitle_mask_tests(matcher)
+    clean_subtitle_mask_style_tests(matcher)
     clean_subtitle_config_tests()
     clean_subtitles_job_tests(matcher)
     clean_subtitles_state_tests()

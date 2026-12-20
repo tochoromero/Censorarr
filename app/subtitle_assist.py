@@ -445,8 +445,14 @@ def _visible_tokens(text: str) -> list[tuple[int, int, str]]:
     return [(m.start(), m.end(), m.group(0)) for m in _TOKEN_RE.finditer(visible)]
 
 
+MASK_STYLES = ("asterisks", "first_letter", "remove")
+
+
 def _mask_word(word: str, style: str) -> str:
-    # Only full-length asterisks for now; other styles (first letter, remove) plug in here.
+    if style == "remove":
+        return ""
+    if style == "first_letter":
+        return word[:1] + "*" * (len(word) - 1)
     return "*" * len(word)
 
 
@@ -510,22 +516,63 @@ def mask_cue_text(text: str, matcher: Any, clean_cfg: dict) -> tuple[str, list[d
         masked_segment.append(segment[seg_pos:])
         masked = "".join(masked_segment)
         out.append(text[pos:a]); out.append(masked); pos = b
+        if style == "remove":
+            # Drop a dangling apostrophe suffix too (fuckin' / fucker's), not just the word.
+            tail = _APOSTROPHE_TAIL_RE.match(text, b)
+            if tail:
+                pos = tail.end()
         masks.append({"original": clean_text(segment), "masked": clean_text(masked), "matched_id": mid})
     out.append(text[pos:])
-    return "".join(out), masks
+    result = "".join(out)
+    if style == "remove" and masks:
+        result = _tidy_removed(text, result)
+    return result, masks
+
+
+_APOSTROPHE_TAIL_RE = re.compile(r"['’][A-Za-z0-9]*")
+_EMPTY_TAG_RE = re.compile(r"<(\w+)[^>]*>\s*</\1>")
+_LEADING_PUNCT_RE = re.compile(r"^(\s*(?:<[^>]+>|\{[^}]*\})*\s*(?:-\s*)?)[!?,.;:…]+\s*")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"[ \t]+([,.!?;:…])")
+
+
+def _tidy_removed(original: str, text: str) -> str:
+    """Tidy a cue after words were removed: collapse spacing, drop empty tags, stray leading
+    punctuation, and lines left with no words. Lines the removal did not touch are kept as-is."""
+    orig_lines = original.split("\n")
+    new_lines = text.split("\n")
+    if len(orig_lines) != len(new_lines):  # removal never crosses lines; be safe anyway
+        orig_lines = [None] * len(new_lines)
+    kept: list[str] = []
+    for before, line in zip(orig_lines, new_lines):
+        if line == before:
+            kept.append(line)
+            continue
+        prev = None
+        while prev != line:
+            prev = line
+            line = _EMPTY_TAG_RE.sub("", line)
+        line = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", line)
+        line = _LEADING_PUNCT_RE.sub(r"\1", line)
+        line = re.sub(r"[ \t]{2,}", " ", line).strip()
+        if not re.search(r"[A-Za-z0-9]", clean_text(line)):
+            continue
+        kept.append(line)
+    return "\n".join(kept)
 
 
 def mask_cues(cues: list[dict], matcher: Any, clean_cfg: dict) -> tuple[list[dict], list[dict]]:
     """Mask parsed cues (``parse_srt_cues``). Returns ``(masked_cues, masks)``.
 
-    Each mask is ``{cue_index, cue_start, cue_end, original, masked, matched_id}``.
-    Cues without matches are returned unchanged.
+    Each mask is ``{cue_index, cue_start, cue_end, original, masked, matched_id}``
+    (``cue_index`` refers to the input cues). Cues without matches are returned
+    unchanged; a cue the ``remove`` style empties is dropped.
     """
     out_cues: list[dict] = []
     masks: list[dict] = []
     for ci, cue in enumerate(cues):
         text, cue_masks = mask_cue_text(cue["text"], matcher, clean_cfg)
-        out_cues.append({**cue, "text": text})
+        if text.strip():  # the remove style can empty a cue entirely; drop it
+            out_cues.append({**cue, "text": text})
         for m in cue_masks:
             masks.append({"cue_index": ci, "cue_start": cue["start"], "cue_end": cue["end"], **m})
     return out_cues, masks
