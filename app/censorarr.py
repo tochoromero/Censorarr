@@ -1525,7 +1525,8 @@ def remux_clean_tracks(src: Path, out: Path, probe: dict, cfg: dict,
         if mp4:
             cmd += [f"-metadata:s:s:{sub_rel}", f"handler_name={sub_title}"]
         cmd += [f"-metadata:s:s:{sub_rel}", f"language={sub_cfg.get('language', 'eng')}"]
-        if bool(sub_cfg.get("make_default", False)):
+        make_default = bool(sub_cfg.get("make_default", False))
+        if make_default:
             # Clear default on every original subtitle (keeping forced and other flags)
             # so the CLEAN subtitle is the only default.
             retained = [st for st in sorted(probe.get("streams", []), key=lambda x: int(x.get("index", 0)))
@@ -1537,6 +1538,15 @@ def remux_clean_tracks(src: Path, out: Path, probe: dict, cfg: dict,
             cmd += [f"-disposition:s:{sub_rel}", "default"]
         else:
             cmd += [f"-disposition:s:{sub_rel}", "0"]
+        if mp4 and not make_default and remaining_sub_count > 0:
+            # The MP4 muxer always enables (ffprobe: "default") one track per type. If no
+            # retained subtitle is default, it would pick the first one, which may be CLEAN.
+            # Hand that flag to the first original subtitle instead (typically it moves off
+            # a replaced CLEAN subtitle that held it).
+            retained = [s for s in probe.get("streams", []) if s.get("codec_type") == "subtitle"
+                        and int(s.get("index", 0)) not in excluded_global_indices]
+            if not any((s.get("disposition") or {}).get("default") for s in retained):
+                cmd += [f"-disposition:s:{1 if sub_place_first else 0}", "default"]
     cmd += [str(out)]
     run_ffmpeg_progress(cmd, duration_of(probe), progress_callback)
 
@@ -1632,7 +1642,11 @@ def validate_clean_subtitle(src_probe: dict, out_probe: dict, cfg: dict) -> None
     if bool(sub_cfg.get("place_first", True)) and rel != 0:
         raise RuntimeError(f"Validation failed: CLEAN subtitle was expected first but is subtitle stream {rel}")
     disp = stream.get("disposition") or {}
-    if bool(disp.get("default")) != bool(sub_cfg.get("make_default", False)):
+    out_subs = [s for s in out_probe.get("streams", []) if s.get("codec_type") == "subtitle"]
+    # MP4 always enables one subtitle track (reported as default), so a lone CLEAN subtitle
+    # (e.g. made from an external SRT) is necessarily default there.
+    mp4_lone_sub = len(out_subs) == 1 and str((out_probe.get("format") or {}).get("format_name", "")).startswith("mov,mp4")
+    if bool(disp.get("default")) != bool(sub_cfg.get("make_default", False)) and not mp4_lone_sub:
         raise RuntimeError("Validation failed: CLEAN subtitle default flag does not match clean_subtitle.make_default")
     if bool(disp.get("forced")):
         raise RuntimeError("Validation failed: CLEAN subtitle must not be forced")

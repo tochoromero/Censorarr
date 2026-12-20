@@ -534,16 +534,82 @@ async def reset_movie(request: Request, _: bool = Depends(auth)):
     body = await request.json(); p = safe_media_path(str(body.get("path", ""))); reset_one(p); return {"ok": True}
 
 
-@app.post("/api/bulk")
-async def bulk(request: Request, _: bool = Depends(auth)):
-    body = await request.json(); action = str(body.get("action", "")); raw_paths = body.get("paths") or []
-    paths = [safe_media_path(str(x)) for x in raw_paths]
+def queue_clean_subtitles(paths: list[Path]) -> int:
+    """Queue one subtitles-only ``clean-subtitles`` job per path; refuse all (409) when unavailable."""
+    reason = pc.clean_subtitle_unavailable_reason(pc.load_config(CONFIG))
+    if reason:
+        raise HTTPException(409, reason)
+    for p in paths:
+        queue_process(p, mode=pc.CLEAN_SUBTITLES_MODE)
+    return len(paths)
+
+
+def run_bulk_action(action: str, paths: list[Path]) -> dict:
     if action in {"reprocess", "retry"}:
         for p in paths: queue_process(p)
     elif action == "reset":
         for p in paths: reset_one(p)
+    elif action == "clean-subtitles":
+        queue_clean_subtitles(paths)
     else: raise HTTPException(400, "Unknown bulk action")
     return {"ok": True, "count": len(paths), "action": action}
+
+
+@app.post("/api/bulk")
+async def bulk(request: Request, _: bool = Depends(auth)):
+    body = await request.json(); action = str(body.get("action", "")); raw_paths = body.get("paths") or []
+    paths = [safe_media_path(str(x)) for x in raw_paths]
+    return run_bulk_action(action, paths)
+
+
+# --- CLEAN subtitle library backfill (ticket #7) ---------------------------------------
+# "Processed" = any final result of a normal run, including "no detections".
+
+
+def clean_subtitle_backfill_candidates(history: dict) -> list[str]:
+    """Paths of processed titles whose state does not record an embedded CLEAN subtitle."""
+    processed = {"applied", "dialogue-applied", "clean-exists", "skipped-clean-exists", "no-detections"}
+    out = []
+    for path, rec in (history or {}).items():
+        if not isinstance(rec, dict) or str(rec.get("status") or "") not in processed:
+            continue
+        sub = rec.get("clean_subtitle")
+        if isinstance(sub, dict) and sub.get("status") == "clean-subtitles-applied":
+            continue
+        out.append(str(path))
+    return out
+
+
+def _clean_subtitle_backfill_history(cfg: dict) -> dict:
+    """Current library rows (state.json + markers, file present, fingerprint current)."""
+    return _current_media_history(cfg, read_json(STATE, {}).get("files", {}))
+
+
+def clean_subtitle_backfill_status(count: bool = True) -> dict:
+    """Availability (with reason) and, unless ``count`` is false, the backfill candidate count."""
+    cfg = pc.load_config(CONFIG)
+    reason = pc.clean_subtitle_unavailable_reason(cfg)
+    count = len(clean_subtitle_backfill_candidates(_clean_subtitle_backfill_history(cfg))) if count else None
+    return {"available": reason is None, "reason": reason, "count": count}
+
+
+def queue_clean_subtitle_backfill(confirm: bool) -> dict:
+    if confirm is not True:
+        raise HTTPException(400, "Confirm the backfill before queueing CLEAN subtitle jobs")
+    cfg = pc.load_config(CONFIG)
+    paths = [Path(p) for p in clean_subtitle_backfill_candidates(_clean_subtitle_backfill_history(cfg))]
+    return {"ok": True, "count": queue_clean_subtitles(paths)}
+
+
+@app.get("/api/clean-subtitles/backfill")
+def clean_subtitles_backfill_count(count: bool = True, _: bool = Depends(auth)):
+    return clean_subtitle_backfill_status(count=count)
+
+
+@app.post("/api/clean-subtitles/backfill")
+async def clean_subtitles_backfill(request: Request, _: bool = Depends(auth)):
+    body = await request.json()
+    return queue_clean_subtitle_backfill(bool(body.get("confirm")) if isinstance(body, dict) else False)
 
 
 @app.get("/api/reports")
