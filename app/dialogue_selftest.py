@@ -130,11 +130,25 @@ def test_validation_without_clean_audio_is_delegated() -> None:
     check(seen == [{"expect_clean_audio": False}], f"Validation without CLEAN audio not delegated: {seen}")
 
 
+def test_remux_forwards_clean_subtitle() -> None:
+    pc = _fake_pc()
+    seen = []
+    pc.remux_with_clean_track = lambda *args, **kwargs: seen.append(kwargs)
+    de.install(pc)
+    cfg = {"clean_track": {"title": "English - CLEAN"}, "dialogue_enhancement": {**de.DEFAULTS, "enabled": False}}
+    request = object()
+    # The full pipeline asks for the CLEAN subtitle in the same remux as CLEAN audio;
+    # the dialogue wrapper must pass it through to the core remux.
+    pc.remux_with_clean_track("src.mkv", "out.mkv", 0, {}, [(1.0, 2.0)], cfg, None, clean_subtitle=request)
+    check(len(seen) == 1 and seen[0].get("clean_subtitle") is request, f"CLEAN subtitle not forwarded: {seen}")
+
+
 def main() -> int:
     test_filters()
     test_title_detection()
     test_default_validation()
     test_validation_without_clean_audio_is_delegated()
+    test_remux_forwards_clean_subtitle()
     print("Dialogue Enhancement self-test: PASS")
     return 0
 

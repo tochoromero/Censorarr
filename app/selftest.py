@@ -285,6 +285,135 @@ def clean_subtitles_job_tests(matcher):
     print('Subtitles-only CLEAN subtitle job end to end (MKV): PASS')
 
 
+PLAIN_SRT = (
+    '1\n00:00:01,000 --> 00:00:03,000\n'
+    'Nothing to see here.\n\n'
+    '2\n00:00:04,000 --> 00:00:06,000\n'
+    'Move along.\n\n'
+)
+PROFANE_WORDS = [{'start': 1.0, 'end': 1.4, 'word': 'fucking', 'probability': .9},
+                 {'start': 1.5, 'end': 1.8, 'word': 'idiot', 'probability': .9}]
+
+
+def _pipeline_cfg(td, **overrides):
+    """Full-pipeline config for synthetic media: no Whisper rescue passes, caches/reports in td."""
+    base = _clean_subtitle_cfg(td, rescue={'enabled': False},
+                               subtitle_assist={'use_dialogue_as_rescue_prompt': False},
+                               audio_cache={'enabled': False})
+    return pc.deep_merge(base, overrides)
+
+
+def _process(media, cfg, matcher, words):
+    """Run the normal pipeline with Whisper replaced by a fixed transcript."""
+    def fake_transcribe(_model, _audio, _cfg, prompt=None, **_kw):
+        return [] if prompt else [dict(w) for w in words]
+    with mock.patch.object(pc, 'transcribe', side_effect=fake_transcribe), mock.patch.object(pc, 'update_heartbeat'):
+        return pc.process_file(media, cfg, None, matcher)
+
+
+def _titles(probe, kind):
+    return [(st.get('tags') or {}).get('title') for st in _streams(probe, kind)]
+
+
+def _report(result):
+    return json.loads(pc.report_json_from_txt(result['report']).read_text(encoding='utf-8'))
+
+
+def pipeline_clean_subtitle_tests(matcher):
+    """Normal processing adds the CLEAN subtitle in the same remux as CLEAN audio (or alone)."""
+    with tempfile.TemporaryDirectory(prefix='censorarr-pipeline-subs-') as td:
+        td = Path(td)
+        cfg = _pipeline_cfg(td)
+
+        # 1. Audio detections: CLEAN audio and CLEAN subtitle in one remux.
+        movie = td / 'Both.mkv'
+        _make_media(movie, srt_text=SRT_WITH_PROFANITY)
+        original_cues = _extract_sub_texts(movie, 0)
+        result = _process(movie, cfg, matcher, PROFANE_WORDS)
+        assert result['status'] == 'applied', result
+        probe = pc.ffprobe(movie)
+        assert _titles(probe, 'audio') == ['English - CLEAN', 'English'], _titles(probe, 'audio')
+        assert _titles(probe, 'subtitle') == ['English - CLEAN', 'English'], _titles(probe, 'subtitle')
+        assert _extract_sub_texts(movie, 0) == EXPECTED_CLEAN_CUES
+        assert _extract_sub_texts(movie, 1) == original_cues
+        cs = _report(result)['clean_subtitle']
+        assert cs['subtitles_only'] is False and cs['mask_count'] == 5, cs
+
+        # 1b. Audio detections, nothing to mask in the subtitle: the CLEAN subtitle still comes along.
+        plain = td / 'PlainSubs.mkv'
+        _make_media(plain, srt_text=PLAIN_SRT)
+        result = _process(plain, cfg, matcher, PROFANE_WORDS)
+        assert result['status'] == 'applied', result
+        probe = pc.ffprobe(plain)
+        assert _titles(probe, 'subtitle') == ['English - CLEAN', 'English'], _titles(probe, 'subtitle')
+        assert _extract_sub_texts(plain, 0) == ['Nothing to see here.', 'Move along.']
+        assert _report(result)['clean_subtitle']['mask_count'] == 0
+
+        # 1c. Combined pass replaces an existing CLEAN subtitle (and CLEAN audio) instead of duplicating it.
+        again = td / 'Again.mkv'
+        _make_media(again, srt_text=SRT_WITH_PROFANITY, clean_audio=True,
+                    existing_clean_srt='1\n00:00:01,000 --> 00:00:02,000\nstale\n\n')
+        result = _process(again, cfg, matcher, PROFANE_WORDS)
+        assert result['status'] == 'applied', result
+        probe = pc.ffprobe(again)
+        assert _titles(probe, 'audio') == ['English - CLEAN', 'English'], _titles(probe, 'audio')
+        assert _titles(probe, 'subtitle') == ['English - CLEAN', 'English'], _titles(probe, 'subtitle')
+        assert _extract_sub_texts(again, 0) == EXPECTED_CLEAN_CUES
+
+        # 2. No audio detections but the subtitle has matches: subtitle-only clean.
+        subs_only = td / 'SubsOnly.mkv'
+        _make_media(subs_only, srt_text=SRT_WITH_PROFANITY)
+        src_audio = _streams(pc.ffprobe(subs_only), 'audio')
+        result = _process(subs_only, cfg, matcher, [])
+        assert result['status'] == 'subtitle-only-clean', result
+        probe = pc.ffprobe(subs_only)
+        assert _titles(probe, 'audio') == ['English'], _titles(probe, 'audio')
+        assert [a.get('codec_name') for a in _streams(probe, 'audio')] == [a.get('codec_name') for a in src_audio]
+        assert _titles(probe, 'subtitle') == ['English - CLEAN', 'English'], _titles(probe, 'subtitle')
+        assert _extract_sub_texts(subs_only, 0) == EXPECTED_CLEAN_CUES
+        report = _report(result)
+        assert report['clean_subtitle']['subtitles_only'] is True and report['clean_subtitle']['mask_count'] == 5, report
+        assert report['mute_ranges'] == [], report
+        assert 'subtitle-only clean' in Path(result['report']).read_text(encoding='utf-8')
+
+        # 3. Nothing in either: the file is not remuxed.
+        untouched = td / 'Nothing.mkv'
+        _make_media(untouched, srt_text=PLAIN_SRT)
+        before = untouched.read_bytes()
+        result = _process(untouched, cfg, matcher, [])
+        assert result['status'] == 'no-detections', result
+        assert untouched.read_bytes() == before
+
+        # Dry run: planned masks reported, file untouched.
+        dry = td / 'Dry.mkv'
+        _make_media(dry, srt_text=SRT_WITH_PROFANITY)
+        before = dry.read_bytes()
+        result = _process(dry, _pipeline_cfg(td, dry_run=True), matcher, [])
+        assert result['status'] == 'dry-run', result
+        assert dry.read_bytes() == before
+        cs = _report(result)['clean_subtitle']
+        assert cs['subtitles_only'] is True and cs['mask_count'] == 5, cs
+        assert [(m['cue_start'], m['original'], m['masked']) for m in cs['masks']][:1] == [(1.0, 'fucking', '*******')], cs
+        assert "'fucking' -> '*******'" in Path(result['report']).read_text(encoding='utf-8')
+
+        # Feature off: CLEAN audio only, exactly as before; subtitle-only matches leave the file alone.
+        off_cfg = _pipeline_cfg(td, clean_subtitle={'enabled': False})
+        off = td / 'Off.mkv'
+        _make_media(off, srt_text=SRT_WITH_PROFANITY)
+        result = _process(off, off_cfg, matcher, PROFANE_WORDS)
+        assert result['status'] == 'applied', result
+        assert _titles(pc.ffprobe(off), 'subtitle') == ['English'], _titles(pc.ffprobe(off), 'subtitle')
+        assert 'clean_subtitle' not in _report(result)
+        off2 = td / 'Off2.mkv'
+        _make_media(off2, srt_text=SRT_WITH_PROFANITY)
+        before = off2.read_bytes()
+        result = _process(off2, off_cfg, matcher, [])
+        assert result['status'] == 'no-detections', result
+        assert off2.read_bytes() == before
+    assert pc.SUBTITLE_ONLY_STATUS in pc.PLEX_REFRESH_STATUSES
+    print('Full pipeline CLEAN subtitle (audio+subs, subtitle-only, untouched, dry run, off): PASS')
+
+
 def clean_subtitles_state_tests():
     """A subtitles-only remux keeps the file's existing completion record valid."""
     rec = {'status': 'clean-subtitles-applied', 'masks': 3}
@@ -631,6 +760,7 @@ def main():
     clean_subtitle_config_tests()
     clean_subtitles_job_tests(matcher)
     clean_subtitles_state_tests()
+    pipeline_clean_subtitle_tests(matcher)
     mp4_clean_track_metadata_tests()
     optional_clean_audio_validation_tests()
     remux_without_clean_audio_tests()

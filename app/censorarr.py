@@ -1454,8 +1454,10 @@ def remux_clean_tracks(src: Path, out: Path, probe: dict, cfg: dict,
         replace = bool(clean_cfg.get("replace_existing_clean", True))
         if existing and not replace:
             raise RuntimeError(f"Clean track already exists and replace_existing_clean=false: {title}")
-        excluded_global_indices = [int(s["index"]) for s, _rel in existing] if replace else []
-        remaining_audio_count = len(audio_streams) - len(excluded_global_indices)
+        excluded_audio = [int(s["index"]) for s, _rel in existing] if replace else []
+        # += keeps the CLEAN-subtitle exclusions from a combined audio+subtitle pass.
+        excluded_global_indices += excluded_audio
+        remaining_audio_count = len(audio_streams) - len(excluded_audio)
         channels = int(audio_streams[audio_rel].get("channels") or 2)
         codec, codec_args = choose_clean_codec(src, channels, str(clean_cfg.get("codec", "auto")))
         filt = build_mute_filter(clean_audio.ranges)
@@ -1525,10 +1527,14 @@ def remux_clean_tracks(src: Path, out: Path, probe: dict, cfg: dict,
     run_ffmpeg_progress(cmd, duration_of(probe), progress_callback)
 
 
-def remux_with_clean_track(src: Path, out: Path, audio_rel: int, probe: dict, ranges: list[tuple[float, float]], cfg: dict, progress_callback=None) -> None:
-    """Remux adding only a CLEAN audio track (the classic full-pipeline remux)."""
+def remux_with_clean_track(src: Path, out: Path, audio_rel: int, probe: dict, ranges: list[tuple[float, float]], cfg: dict, progress_callback=None,
+                           clean_subtitle: CleanSubtitleRequest | None = None) -> None:
+    """Remux adding a CLEAN audio track, plus the CLEAN subtitle when given (the full-pipeline remux).
+
+    The worker wraps this function (dialogue enhancement); wrappers must forward ``clean_subtitle``.
+    """
     remux_clean_tracks(src, out, probe, cfg, clean_audio=CleanAudioRequest(audio_rel, ranges),
-                       progress_callback=progress_callback)
+                       progress_callback=progress_callback, clean_subtitle=clean_subtitle)
 
 
 def _audio_stream_signature(probe: dict) -> list[tuple[str, str, str, str]]:
@@ -1745,9 +1751,7 @@ def process_file(path: Path, cfg: dict, model: WhisperModel, matcher: ProfanityM
         return {"status": "skipped-clean-exists"}
 
     audio_stream, audio_rel = select_audio_stream(src_probe, cfg.get("audio_track", "auto"))
-    workroot = Path("/work")
-    workroot.mkdir(parents=True, exist_ok=True)
-    workdir = Path(tempfile.mkdtemp(prefix="censorarr-", dir=str(workroot)))
+    workdir = _work_dir("censorarr-")
     # The normal pass and rescue/subtitle passes can share one source-file read. Keep the
     # extracted audio in a fingerprinted cache until the job succeeds so a stopped/failed
     # retry does not spend another minute re-extracting the same movie.
@@ -1839,6 +1843,9 @@ def process_file(path: Path, cfg: dict, model: WhisperModel, matcher: ProfanityM
                 continue
             detections.append(d)
         ranges = merge_mute_ranges(detections, cfg, words=words, audio_path=mono)
+        clean_sub = (build_clean_subtitle(path, src_probe, cfg, matcher, workdir)
+                     if clean_subtitle_unavailable_reason(cfg) is None else None)
+        remux_kind = clean_remux_kind(ranges, clean_sub)
 
         payload = {
             "version": VERSION, "file": str(path), "dry_run": bool(cfg.get("dry_run", True)),
@@ -1850,6 +1857,8 @@ def process_file(path: Path, cfg: dict, model: WhisperModel, matcher: ProfanityM
             "rescue_windows": windows, "subtitle_assist": subtitle_details,
             "audio_stream": {k: audio_stream.get(k) for k in ("index", "codec_name", "channels", "channel_layout", "tags")},
         }
+        if clean_sub is not None:
+            payload["clean_subtitle"] = clean_sub.report_section(subtitles_only=remux_kind == REMUX_SUBTITLE_ONLY)
         if cfg["reports"].get("keep_transcript_json", True):
             payload["transcript_words"] = words
         if cfg["reports"].get("keep_rescue_details", True):
@@ -1867,50 +1876,101 @@ def process_file(path: Path, cfg: dict, model: WhisperModel, matcher: ProfanityM
             update_heartbeat("awaiting-review", str(path), progress=100, detections=len(detections), report=str(report))
             analysis_ok = True
             return {"status": "awaiting-review", "report": str(report), "detections": len(detections)}
-        if not ranges:
+        if remux_kind is None:
             logging.info("No profanity detections; no clean track added")
             update_heartbeat("completed", str(path), progress=100, detections=0)
             analysis_ok = True
             return {"status": "no-detections", "report": str(report)}
 
-        suffix = path.suffix
-        temp_out = path.with_name(path.name + ".censorarr.tmp" + suffix)
-        if temp_out.exists():
-            temp_out.unlink()
-        logging.info("Building clean track (%d mute ranges) into temporary output", len(ranges))
-        update_heartbeat("remuxing", str(path), progress=0, normal_count=len(normal), rescue_count=len(rescue_det), mute_ranges=len(ranges))
-        remux_with_clean_track(
-            path, temp_out, audio_rel, src_probe, ranges, cfg,
-            progress_callback=lambda pct: update_heartbeat("remuxing", str(path), progress=pct, normal_count=len(normal), rescue_count=len(rescue_det), mute_ranges=len(ranges))
+        heartbeat_extra = {"normal_count": len(normal), "rescue_count": len(rescue_det), "mute_ranges": len(ranges)}
+        status = apply_clean_remux(
+            path, src_stat, src_probe, cfg, remux_kind, audio_rel=audio_rel, ranges=ranges, clean_sub=clean_sub,
+            progress_callback=lambda pct: update_heartbeat("remuxing", str(path), progress=pct, **heartbeat_extra),
         )
-        update_heartbeat("validating", str(path), progress=0)
-        out_probe = ffprobe(temp_out)
-        if cfg["safety"].get("validate_output", True):
-            validate_output(src_probe, out_probe, cfg)
-        update_heartbeat("validating", str(path), progress=100)
-        preserve_metadata(src_stat, temp_out, cfg)
-
-        if cfg["safety"].get("backup_original", False):
-            backup = path.with_name(path.name + ".preclean.bak")
-            if backup.exists():
-                raise RuntimeError(f"Backup already exists: {backup}")
-            os.replace(path, backup)
-            try:
-                os.replace(temp_out, path)
-            except Exception:
-                os.replace(backup, path)
-                raise
-            logging.info("Original retained as backup: %s", backup)
-        else:
-            os.replace(temp_out, path)
-        logging.info("SUCCESS: added/replaced clean track: %s", path)
         update_heartbeat("completed", str(path), progress=100, detections=len(detections))
         analysis_ok = True
-        return {"status": "applied", "report": str(report), "detections": len(detections)}
+        result = {"status": status, "report": str(report), "detections": len(detections)}
+        if clean_sub is not None:
+            result["clean_subtitle_masks"] = len(clean_sub.masks)
+        return result
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
         if analysis_ok and cache_dir and not bool((cfg.get("audio_cache", {}) or {}).get("keep_after_success", False)):
             shutil.rmtree(cache_dir, ignore_errors=True)
+
+
+REMUX_CLEAN_AUDIO = "clean-audio"
+REMUX_SUBTITLE_ONLY = "subtitle-only"
+SUBTITLE_ONLY_STATUS = "subtitle-only-clean"
+
+
+def clean_remux_kind(ranges: list[tuple[float, float]], clean_sub: "CleanSubtitle | None") -> str | None:
+    """What a CLEAN remux should do after detection.
+
+    ``REMUX_CLEAN_AUDIO`` when there are mute ranges (the CLEAN subtitle, if one could be
+    built, always comes along, even with zero masks); ``REMUX_SUBTITLE_ONLY`` when only the
+    subtitle has masks; ``None`` when there is nothing to clean and the file stays untouched.
+    """
+    if ranges:
+        return REMUX_CLEAN_AUDIO
+    if clean_sub is not None and clean_sub.srt_path is not None and clean_sub.masks:
+        return REMUX_SUBTITLE_ONLY
+    return None
+
+
+def apply_clean_remux(path: Path, src_stat: os.stat_result, src_probe: dict, cfg: dict, kind: str, *,
+                      audio_rel: int, ranges: list[tuple[float, float]], clean_sub: "CleanSubtitle | None",
+                      progress_callback=None) -> str:
+    """Build, validate and swap in the CLEAN remux decided by ``clean_remux_kind``.
+
+    Returns the job status: ``applied`` (CLEAN audio, plus the CLEAN subtitle when one was
+    built) or ``SUBTITLE_ONLY_STATUS`` (CLEAN subtitle only; audio streams copied as-is).
+    The CLEAN-audio path goes through ``remux_with_clean_track``/``validate_output`` so the
+    worker's wrappers (e.g. dialogue enhancement) still apply.
+    """
+    sub_req = CleanSubtitleRequest(clean_sub.srt_path) if clean_sub is not None and clean_sub.srt_path is not None else None
+    temp_out = path.with_name(path.name + ".censorarr.tmp" + path.suffix)
+    if temp_out.exists():
+        temp_out.unlink()
+    validate = bool(cfg.get("safety", {}).get("validate_output", True))
+    update_heartbeat("remuxing", str(path), progress=0)
+    if kind == REMUX_CLEAN_AUDIO:
+        logging.info("Building clean track (%d mute ranges)%s into temporary output", len(ranges),
+                     " with CLEAN subtitle" if sub_req else "")
+        extra = {"clean_subtitle": sub_req} if sub_req is not None else {}
+        remux_with_clean_track(path, temp_out, audio_rel, src_probe, ranges, cfg,
+                               progress_callback=progress_callback, **extra)
+    elif kind == REMUX_SUBTITLE_ONLY and sub_req is not None:
+        logging.info("No audio detections; building subtitle-only clean (%d masks)", len(clean_sub.masks))
+        remux_clean_tracks(path, temp_out, src_probe, cfg, clean_audio=None,
+                           progress_callback=progress_callback, clean_subtitle=sub_req)
+    else:
+        raise ValueError(f"Nothing to remux for kind {kind!r}")
+    update_heartbeat("validating", str(path), progress=0)
+    try:
+        out_probe = ffprobe(temp_out)
+        if validate:
+            if kind == REMUX_CLEAN_AUDIO:
+                validate_output(src_probe, out_probe, cfg)
+            else:
+                validate_output(src_probe, out_probe, cfg, expect_clean_audio=False)
+            if sub_req is not None:
+                validate_clean_subtitle(src_probe, out_probe, cfg)
+        update_heartbeat("validating", str(path), progress=100)
+        preserve_metadata(src_stat, temp_out, cfg)
+        replace_with_output(path, temp_out, cfg)
+    except Exception:
+        try:
+            if temp_out.exists():
+                temp_out.unlink()
+        except OSError:
+            pass
+        raise
+    if kind == REMUX_CLEAN_AUDIO:
+        logging.info("SUCCESS: added/replaced clean track%s: %s", " and CLEAN subtitle" if sub_req else "", path)
+        return "applied"
+    logging.info("SUCCESS: subtitle-only clean (CLEAN subtitle added/replaced): %s", path)
+    return SUBTITLE_ONLY_STATUS
 
 
 def report_json_from_txt(report: str | Path) -> Path:
@@ -2369,7 +2429,7 @@ def subtitle_gate(path: Path, probe: dict, cfg: dict, fp: str) -> tuple[str, dic
 
 
 # Completion statuses where the media file itself changed and Plex should refresh it.
-PLEX_REFRESH_STATUSES = {"applied", "clean-subtitles-applied"}
+PLEX_REFRESH_STATUSES = {"applied", "clean-subtitles-applied", SUBTITLE_ONLY_STATUS}
 
 
 def after_success(path: Path, cfg: dict, status: str, rating: str | None, report: str | None) -> None:
@@ -2537,7 +2597,7 @@ def daemon(cfg: dict, args: argparse.Namespace) -> None:
                 "processing_seconds": elapsed, "detections": result.get("detections"),
             }
             state_save(state_path, state)
-            if result.get("status") in {"applied", "no-detections", "skipped-clean-exists"}:
+            if result.get("status") in {"applied", "no-detections", "skipped-clean-exists", SUBTITLE_ONLY_STATUS}:
                 marker_write(p, cfg, str(result.get("status")), rating=rating, report=result.get("report"))
                 after_success(p, cfg, str(result.get("status")), rating, result.get("report"))
         except Exception as exc:

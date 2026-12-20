@@ -20,6 +20,9 @@ LEGACY_PROFANITY_STATUSES = {
     "no-detections",
     "clean-exists",
     "skipped-clean-exists",
+    # No audio detections, CLEAN subtitle added (censorarr.SUBTITLE_ONLY_STATUS):
+    # profanity analysis is complete just like "no-detections".
+    "subtitle-only-clean",
 }
 
 
@@ -446,10 +449,10 @@ def install(pc, dialogue) -> None:
             result = original_process_file(path, run_cfg, model, matcher)
             status = str(result.get("status"))
 
-            # A no-detections profanity result still means profanity analysis completed.
+            # A no-detections (or subtitle-only clean) profanity result still means profanity analysis completed.
             # If Dialogue Enhancement is pending, add it without a second Whisper pass
             # and record BOTH feature completions in the same marker update.
-            if dialogue_enabled and dialogue_needed and status == "no-detections":
+            if dialogue_enabled and dialogue_needed and status in {"no-detections", "subtitle-only-clean"}:
                 return dialogue_only(
                     path,
                     cfg,
