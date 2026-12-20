@@ -139,6 +139,152 @@ def clean_subtitle_mask_tests(matcher):
     print('CLEAN subtitle masking (asterisks, markup, phrases, exceptions, punctuation): PASS')
 
 
+def _make_media(path, srt_text=None, clean_audio=False, existing_clean_srt=None):
+    """Synthesize a small media file: video, English audio, optional CLEAN audio and English text subtitle."""
+    td = path.parent
+    cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y',
+           '-f', 'lavfi', '-i', 'color=c=black:s=64x64:r=10:d=13',
+           '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo']
+    maps = ['-map', '0:v', '-map', '1:a']
+    meta = ['-metadata:s:a:0', 'title=English', '-metadata:s:a:0', 'language=eng']
+    n_in = 2
+    if clean_audio:
+        cmd += ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=mono']
+        maps += ['-map', f'{n_in}:a']
+        meta += ['-metadata:s:a:1', 'title=English - CLEAN', '-metadata:s:a:1', 'language=eng']
+        n_in += 1
+    sub_rel = 0
+    for title, text in (('English - CLEAN', existing_clean_srt), ('English', srt_text)):
+        if text is None:
+            continue
+        sp = td / f'input-{sub_rel}.srt'
+        sp.write_text(text, encoding='utf-8')
+        cmd += ['-i', str(sp)]
+        maps += ['-map', f'{n_in}:s']
+        meta += [f'-metadata:s:s:{sub_rel}', f'title={title}', f'-metadata:s:s:{sub_rel}', 'language=eng']
+        n_in += 1; sub_rel += 1
+    cmd += maps + meta + ['-t', '13', '-c:v', 'mpeg4', '-c:a', 'aac', '-c:s', 'srt', str(path)]
+    subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def _streams(probe, kind):
+    return [st for st in probe.get('streams', []) if st.get('codec_type') == kind]
+
+
+def _extract_sub_texts(path, rel):
+    cp = subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-i', str(path), '-map', f'0:s:{rel}', '-f', 'srt', '-'],
+                        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return [c['text'] for c in sa.parse_srt_cues(cp.stdout)]
+
+
+def _clean_subtitle_cfg(td, **overrides):
+    cfg = pc.deep_merge(pc.DEFAULT_CONFIG, {
+        'dry_run': False,
+        'clean_subtitle': {'enabled': True},
+        'reports': {'directory': str(td / 'reports')},
+        'marker': {'enabled': False},
+    })
+    return pc.deep_merge(cfg, overrides)
+
+
+def clean_subtitle_config_tests():
+    defaults = pc.deep_merge(pc.DEFAULT_CONFIG, {'clean_track': {'title': 'X'}})['clean_subtitle']
+    assert defaults == {'enabled': False, 'title': 'English - CLEAN', 'language': 'eng', 'mask_style': 'asterisks',
+                        'make_default': False, 'place_first': True}, defaults
+    # Subtitle Assist never offers a clean subtitle (by title or MP4 handler name) as a source.
+    probe = _probe({'codec_type': 'subtitle', 'codec_name': 'subrip', 'tags': {'language': 'eng', 'title': 'English - CLEAN'}},
+                   {'codec_type': 'subtitle', 'codec_name': 'mov_text', 'tags': {'language': 'eng', 'handler_name': 'English - CLEAN'}},
+                   {'codec_type': 'subtitle', 'codec_name': 'subrip', 'tags': {'language': 'eng', 'title': 'English'}})
+    cfg = pc.deep_merge(pc.DEFAULT_CONFIG, {'subtitle_assist': {'use_external': False}})
+    sources = sa.list_sources(Path('/nonexistent/movie.mkv'), probe, cfg)
+    assert [x['global_index'] for x in sources] == [2], sources
+    print('CLEAN subtitle config defaults + source exclusion: PASS')
+
+
+EXPECTED_CLEAN_CUES = [
+    "Don't be a <i>*******</i> idiot.",
+    'Nothing to see here.\nMove along.',
+    "That's **** ****, man.",
+    "****! He's ******' late and the ******'s cold.",
+]
+
+
+def clean_subtitles_job_tests(matcher):
+    """Subtitles-only job end to end on synthetic MKV files."""
+    with tempfile.TemporaryDirectory(prefix='censorarr-clean-subs-') as td, mock.patch.object(pc, 'update_heartbeat'):
+        td = Path(td)
+        cfg = _clean_subtitle_cfg(td)
+        movie = td / 'Movie.mkv'
+        _make_media(movie, srt_text=SRT_WITH_PROFANITY, clean_audio=True)
+        original_cues = _extract_sub_texts(movie, 0)
+        src_audio = _streams(pc.ffprobe(movie), 'audio')
+
+        result = pc.clean_subtitles_file(movie, cfg, matcher)
+        assert result['status'] == 'clean-subtitles-applied', result
+        assert result['masks'] == 5, result
+        probe = pc.ffprobe(movie)
+        subs = _streams(probe, 'subtitle')
+        titles = [(st.get('tags') or {}).get('title') for st in subs]
+        assert titles == ['English - CLEAN', 'English'], titles
+        clean = subs[0]
+        assert (clean.get('tags') or {}).get('language') == 'eng', clean
+        assert not (clean.get('disposition') or {}).get('default'), clean
+        assert not (clean.get('disposition') or {}).get('forced'), clean
+        assert _extract_sub_texts(movie, 0) == EXPECTED_CLEAN_CUES
+        assert _extract_sub_texts(movie, 1) == original_cues
+        out_audio = _streams(probe, 'audio')
+        assert [(a.get('tags') or {}).get('title') for a in out_audio] == ['English', 'English - CLEAN'], out_audio
+        assert [a.get('channels') for a in out_audio] == [a.get('channels') for a in src_audio], out_audio
+        assert len(_streams(probe, 'video')) == 1
+        report = json.loads(pc.report_json_from_txt(result['report']).read_text(encoding='utf-8'))
+        cs = report['clean_subtitle']
+        assert cs['subtitles_only'] is True and cs['mask_count'] == 5, cs
+        assert cs['source']['title'] == 'English', cs
+        assert (cs['masks'][0]['cue_start'], cs['masks'][0]['original'], cs['masks'][0]['masked']) == (1.0, 'fucking', '*******'), cs
+        assert 'fucking' in Path(result['report']).read_text(encoding='utf-8')
+
+        # Second run: replaces the clean subtitle and never reads it as the source.
+        result = pc.clean_subtitles_file(movie, cfg, matcher)
+        assert result['status'] == 'clean-subtitles-applied' and result['masks'] == 5, result
+        subs = _streams(pc.ffprobe(movie), 'subtitle')
+        assert [(st.get('tags') or {}).get('title') for st in subs] == ['English - CLEAN', 'English'], subs
+        assert _extract_sub_texts(movie, 0) == EXPECTED_CLEAN_CUES
+
+        # An existing clean subtitle placed elsewhere is replaced, not duplicated.
+        other = td / 'Other.mkv'
+        _make_media(other, srt_text=SRT_WITH_PROFANITY, existing_clean_srt='1\n00:00:01,000 --> 00:00:02,000\nstale\n\n')
+        result = pc.clean_subtitles_file(other, cfg, matcher)
+        assert result['status'] == 'clean-subtitles-applied', result
+        assert [(st.get('tags') or {}).get('title') for st in _streams(pc.ffprobe(other), 'subtitle')] == ['English - CLEAN', 'English']
+        assert _extract_sub_texts(other, 0) == EXPECTED_CLEAN_CUES
+
+        # Dry run: file byte-identical, report lists planned masks.
+        dry = td / 'Dry.mkv'
+        _make_media(dry, srt_text=SRT_WITH_PROFANITY)
+        before = dry.read_bytes()
+        result = pc.clean_subtitles_file(dry, _clean_subtitle_cfg(td, dry_run=True), matcher)
+        assert result['status'] == 'dry-run' and result['masks'] == 5, result
+        assert dry.read_bytes() == before
+        report = json.loads(pc.report_json_from_txt(result['report']).read_text(encoding='utf-8'))
+        assert report['dry_run'] is True and report['clean_subtitle']['mask_count'] == 5, report
+
+        # No usable text subtitle.
+        bare = td / 'Bare.mkv'
+        _make_media(bare)
+        before = bare.read_bytes()
+        result = pc.clean_subtitles_file(bare, cfg, matcher)
+        assert result['status'] == 'no-subtitle-source', result
+        assert bare.read_bytes() == before
+
+        # Feature or Subtitle Assist disabled: nothing happens, with a reason.
+        before = dry.read_bytes()
+        for off in ({'clean_subtitle': {'enabled': False}}, {'subtitle_assist': {'enabled': False}}):
+            result = pc.clean_subtitles_file(dry, _clean_subtitle_cfg(td, **off), matcher)
+            assert result['status'] == 'clean-subtitles-disabled' and result.get('reason'), result
+            assert dry.read_bytes() == before
+    print('Subtitles-only CLEAN subtitle job end to end (MKV): PASS')
+
+
 def mp4_clean_track_metadata_tests():
     """Regression test for MP4 CLEAN-track naming/validation."""
     with tempfile.TemporaryDirectory(prefix='censorarr-mp4-meta-') as td:
@@ -445,6 +591,8 @@ def main():
     mute_filter_tests()
     subtitle_tests(matcher)
     clean_subtitle_mask_tests(matcher)
+    clean_subtitle_config_tests()
+    clean_subtitles_job_tests(matcher)
     mp4_clean_track_metadata_tests()
     optional_clean_audio_validation_tests()
     remux_without_clean_audio_tests()

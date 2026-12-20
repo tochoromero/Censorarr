@@ -53,6 +53,29 @@ def _external_language_kind(media: Path, p: Path) -> tuple[bool, bool, int]:
     return True, forced, 40
 
 
+def clean_subtitle_title(cfg: dict) -> str:
+    return str((cfg.get("clean_subtitle", {}) or {}).get("title") or "English - CLEAN")
+
+
+def _is_clean_subtitle(stream: dict, cfg: dict) -> bool:
+    title = clean_subtitle_title(cfg).strip().lower()
+    tags = stream.get("tags", {}) or {}
+    return any(str(tags.get(k, "")).strip().lower() == title for k in ("title", "handler_name"))
+
+
+def find_clean_subtitle_streams(probe: dict, cfg: dict) -> list[tuple[dict, int]]:
+    """Existing CLEAN subtitle streams as ``(stream, subtitle-relative index)``, matched by title or MP4 handler name."""
+    out: list[tuple[dict, int]] = []
+    rel = 0
+    for s in probe.get("streams", []):
+        if s.get("codec_type") != "subtitle":
+            continue
+        if _is_clean_subtitle(s, cfg):
+            out.append((s, rel))
+        rel += 1
+    return out
+
+
 def list_sources(media: Path, probe: dict, cfg: dict) -> list[dict]:
     scfg = subtitle_cfg(cfg)
     if not scfg.get("enabled", True):
@@ -88,6 +111,10 @@ def list_sources(media: Path, probe: dict, cfg: dict) -> list[dict]:
             tags = s.get("tags", {}) or {}
             lang = str(tags.get("language", "")).lower()
             title = str(tags.get("title", "")).lower()
+            if _is_clean_subtitle(s, cfg):
+                # Never read an already-masked CLEAN subtitle back as a detection/cleaning source.
+                rel += 1
+                continue
             disp = s.get("disposition", {}) or {}
             forced = bool(disp.get("forced")) or "forced" in title
             usable = codec in TEXT_CODECS or (codec and codec not in IMAGE_CODECS)
