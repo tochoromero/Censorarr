@@ -1926,6 +1926,7 @@ def process_file(path: Path, cfg: dict, model: WhisperModel, matcher: ProfanityM
         result = {"status": status, "report": str(report), "detections": len(detections)}
         if clean_sub is not None:
             result["clean_subtitle_masks"] = len(clean_sub.masks)
+            result["clean_subtitle_embedded"] = clean_sub.srt_path is not None
         return result
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
@@ -2078,7 +2079,17 @@ def apply_report_to_file(path: Path, report: str | Path, cfg: dict, excluded_ind
     result = {"status": status, "report": str(Path(report)), "detections": len(dets)}
     if clean_sub is not None:
         result["clean_subtitle_masks"] = len(clean_sub.masks)
+        result["clean_subtitle_embedded"] = clean_sub.srt_path is not None
     return result
+
+
+def embedded_clean_subtitle_record(result: dict) -> dict | None:
+    """The per-file ``clean_subtitle`` record for a normal or review-apply result that
+    embedded a CLEAN subtitle (same shape as a subtitles-only job's), or None."""
+    if not result.get("clean_subtitle_embedded"):
+        return None
+    return {"status": CLEAN_SUBTITLES_APPLIED_STATUS, "time": time.time(), "report": result.get("report"),
+            "masks": int(result.get("clean_subtitle_masks") or 0)}
 
 
 def clean_subtitle_unavailable_reason(cfg: dict) -> str | None:
@@ -2143,6 +2154,7 @@ def replace_with_output(path: Path, temp_out: Path, cfg: dict) -> None:
 
 
 CLEAN_SUBTITLES_MODE = "clean-subtitles"
+CLEAN_SUBTITLES_APPLIED_STATUS = "clean-subtitles-applied"
 CLEAN_SUBTITLES_REPORT_SUFFIX = "-clean-subtitles"
 
 
@@ -2665,6 +2677,9 @@ def daemon(cfg: dict, args: argparse.Namespace) -> None:
                 "media_type": media_type_for(p,cfg), "time": time.time(), "report": result.get("report"), "rating": rating,
                 "processing_seconds": elapsed, "detections": result.get("detections"),
             }
+            clean_sub_record = embedded_clean_subtitle_record(result)
+            if clean_sub_record:
+                state["files"][key]["clean_subtitle"] = clean_sub_record
             state_save(state_path, state)
             if result.get("status") in {"applied", "no-detections", "skipped-clean-exists", SUBTITLE_ONLY_STATUS}:
                 marker_write(p, cfg, str(result.get("status")), rating=rating, report=result.get("report"))
@@ -2695,6 +2710,9 @@ def daemon(cfg: dict, args: argparse.Namespace) -> None:
             state["files"][key] = {**old, "fingerprint": fingerprint(p), "config_signature": sig,
                                    "status": result.get("status"), "time": time.time(), "report": result.get("report"),
                                    "processing_seconds": max(0.0, time.time()-started), "review_applied": True}
+            clean_sub_record = embedded_clean_subtitle_record(result)
+            if clean_sub_record:
+                state["files"][key]["clean_subtitle"] = clean_sub_record
             state_save(state_path, state)
             if result.get("status") in {"applied", "no-detections", SUBTITLE_ONLY_STATUS}:
                 marker_write(p, cfg, str(result.get("status")), rating=rating, report=result.get("report"))

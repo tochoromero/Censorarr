@@ -661,6 +661,38 @@ def clean_subtitles_awaiting_review_tests():
     print('Clean subtitles job declines titles awaiting review: PASS')
 
 
+def embedded_clean_subtitle_record_tests(matcher):
+    """Normal processing and review apply record an embedded CLEAN subtitle in per-file state."""
+    rec = pc.embedded_clean_subtitle_record
+    assert rec({'status': 'no-detections', 'report': 'r.txt'}) is None
+    assert rec({'status': 'dry-run', 'report': 'r.txt', 'clean_subtitle_masks': 2}) is None
+    with tempfile.TemporaryDirectory(prefix='censorarr-embedded-subs-') as td:
+        td = Path(td)
+        cfg = _pipeline_cfg(td)
+        both = td / 'Both.mkv'
+        _make_media(both, srt_text=SRT_WITH_PROFANITY)
+        result = _process(both, cfg, matcher, PROFANE_WORDS)
+        got = rec(result)
+        assert got is not None and got['status'] == 'clean-subtitles-applied' and got['masks'] == 5, got
+        assert got['report'] == result['report'] and got['time'] > 0, got
+        subs_only = td / 'SubsOnly.mkv'
+        _make_media(subs_only, srt_text=SRT_WITH_PROFANITY)
+        got = rec(_process(subs_only, cfg, matcher, []))
+        assert got is not None and got['masks'] == 5, got
+        # CLEAN audio applied, but no subtitle to clean: nothing embedded, nothing recorded.
+        nosubs = td / 'NoSubs.mkv'
+        _make_media(nosubs)
+        result = _process(nosubs, cfg, matcher, PROFANE_WORDS)
+        assert result['status'] == 'applied' and rec(result) is None, result
+        # Review apply embeds it too.
+        review = td / 'Review.mkv'
+        _make_media(review, srt_text=SRT_WITH_PROFANITY)
+        result = _review(review, cfg, matcher, PROFANE_WORDS)
+        got = rec(result)
+        assert result['status'] == 'applied' and got is not None and got['masks'] == 5, (result, got)
+    print('Embedded CLEAN subtitle recorded for backfill: PASS')
+
+
 def clean_subtitles_start_gate_tests():
     """A gated subtitles-only job waits without blocking other manual jobs or being dropped."""
     with tempfile.TemporaryDirectory(prefix='censorarr-queue-') as td:
@@ -1046,6 +1078,7 @@ def main():
     clean_subtitles_mp4_job_tests(matcher)
     clean_subtitles_state_tests()
     clean_subtitles_start_gate_tests()
+    embedded_clean_subtitle_record_tests(matcher)
     clean_subtitles_awaiting_review_tests()
     pipeline_clean_subtitle_tests(matcher)
     review_clean_subtitle_tests(matcher)
