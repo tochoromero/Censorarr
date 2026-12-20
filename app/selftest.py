@@ -87,6 +87,56 @@ def subtitle_tests(matcher):
         print('Global subtitle/transcript alignment test (+30s bad timing, asshole vs hassle): PASS')
 
 
+SRT_WITH_PROFANITY = (
+    '1\n00:00:01,000 --> 00:00:03,000\n'
+    "Don't be a <i>fucking</i> idiot.\n\n"
+    '2\n00:00:04,000 --> 00:00:06,000\n'
+    'Nothing to see here.\n'
+    'Move along.\n\n'
+    '3\n00:00:07,500 --> 00:00:09,000\n'
+    "That's bull shit, man.\n\n"
+    '4\n00:00:10,000 --> 00:00:12,000\n'
+    "Shit! He's fuckin' late and the fucker's cold.\n\n"
+)
+
+
+def clean_subtitle_mask_tests(matcher):
+    """Pure masking of an SRT with the profanity matcher (no ffmpeg)."""
+    clean_cfg = {'mask_style': 'asterisks'}
+    masked, masks = sa.mask_srt(SRT_WITH_PROFANITY, matcher, clean_cfg)
+    assert masked == (
+        '1\n00:00:01,000 --> 00:00:03,000\n'
+        "Don't be a <i>*******</i> idiot.\n\n"
+        '2\n00:00:04,000 --> 00:00:06,000\n'
+        'Nothing to see here.\n'
+        'Move along.\n\n'
+        '3\n00:00:07,500 --> 00:00:09,000\n'
+        "That's **** ****, man.\n\n"
+        '4\n00:00:10,000 --> 00:00:12,000\n'
+        "****! He's ******' late and the ******'s cold.\n\n"
+    ), masked
+    summary = [(m['cue_index'], m['cue_start'], m['cue_end'], m['original'], m['masked'], m['matched_id']) for m in masks]
+    assert summary == [
+        (0, 1.0, 3.0, 'fucking', '*******', 'fuck'),
+        (2, 7.5, 9.0, 'bull shit', '**** ****', 'bullshit'),
+        (3, 10.0, 12.0, 'Shit', '****', 'shit'),
+        (3, 10.0, 12.0, 'fuckin', '******', 'fuck'),
+        (3, 10.0, 12.0, 'fucker', '******', 'fuck'),
+    ], summary
+
+    # A cue with nothing to mask comes back byte-identical, and so does a subtitle with no matches.
+    plain = '7\n00:01:00,000 --> 00:01:02,000\n<b>Hello</b> there.\n\n'
+    assert sa.mask_srt(plain, matcher, clean_cfg) == (plain, [])
+
+    # User exceptions stay unmasked in subtitles too.
+    saved = matcher.user_exceptions
+    matcher.user_exceptions = {'phrases': {pc.canonicalize_pattern('bull shit'), pc.canonicalize_pattern('shit')}, 'ids': {'fuck'}}
+    try:
+        masked, masks = sa.mask_srt(SRT_WITH_PROFANITY, matcher, clean_cfg)
+    finally:
+        matcher.user_exceptions = saved
+    assert masks == [] and masked == SRT_WITH_PROFANITY, (masked, masks)
+    print('CLEAN subtitle masking (asterisks, markup, phrases, exceptions, punctuation): PASS')
 
 
 def mp4_clean_track_metadata_tests():
@@ -394,6 +444,7 @@ def main():
     profanity_tests(matcher)
     mute_filter_tests()
     subtitle_tests(matcher)
+    clean_subtitle_mask_tests(matcher)
     mp4_clean_track_metadata_tests()
     optional_clean_audio_validation_tests()
     remux_without_clean_audio_tests()
