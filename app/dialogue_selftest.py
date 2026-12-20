@@ -114,10 +114,27 @@ def test_default_validation() -> None:
     pc.validate_output(_source_probe(), _output_probe(dialogue_default=True, clean_default=False), cfg)
 
 
+def test_validation_without_clean_audio_is_delegated() -> None:
+    pc = _fake_pc()
+    seen = []
+    pc.validate_output = lambda *args, **kwargs: seen.append(kwargs)
+    de.install(pc)
+    cfg = {
+        "clean_track": {"title": "English - CLEAN"},
+        "dialogue_enhancement": {**de.DEFAULTS, "enabled": True},
+        "safety": {"duration_tolerance_seconds": 2.0},
+    }
+    # A remux that adds no CLEAN audio adds no dialogue track either, so the
+    # dialogue wrapper must hand validation to the core unchanged-audio check.
+    pc.validate_output(_source_probe(), _source_probe(), cfg, expect_clean_audio=False)
+    check(seen == [{"expect_clean_audio": False}], f"Validation without CLEAN audio not delegated: {seen}")
+
+
 def main() -> int:
     test_filters()
     test_title_detection()
     test_default_validation()
+    test_validation_without_clean_audio_is_delegated()
     print("Dialogue Enhancement self-test: PASS")
     return 0
 

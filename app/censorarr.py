@@ -1400,30 +1400,46 @@ def build_mute_filter(ranges: list[tuple[float, float]]) -> str:
     return ",".join(filters)
 
 
-def remux_with_clean_track(src: Path, out: Path, audio_rel: int, probe: dict, ranges: list[tuple[float, float]], cfg: dict, progress_callback=None) -> None:
+@dataclass(frozen=True)
+class CleanAudioRequest:
+    """Build a CLEAN audio track from source audio stream ``audio_rel`` with ``ranges`` muted."""
+    audio_rel: int
+    ranges: list[tuple[float, float]]
+
+
+def remux_clean_tracks(src: Path, out: Path, probe: dict, cfg: dict,
+                       clean_audio: CleanAudioRequest | None = None, progress_callback=None) -> None:
+    """Remux ``src`` into ``out`` adding the requested clean tracks in a single pass.
+
+    Every original stream is stream-copied in its original order. With ``clean_audio``
+    an existing CLEAN audio is replaced by a newly encoded one; without it all audio
+    streams, including an existing CLEAN audio, are kept as copies. Pair with
+    ``validate_output(..., expect_clean_audio=clean_audio is not None)``.
+    """
     clean_cfg = cfg["clean_track"]
     title = str(clean_cfg.get("title", "English - CLEAN"))
-    existing = find_clean_audio_streams(probe, title)
-    replace = bool(clean_cfg.get("replace_existing_clean", True))
-    if existing and not replace:
-        raise RuntimeError(f"Clean track already exists and replace_existing_clean=false: {title}")
-
     audio_streams = [s for s in probe.get("streams", []) if s.get("codec_type") == "audio"]
-    excluded_global_indices = [int(s["index"]) for s, _rel in existing] if replace else []
-    remaining_audio_count = len(audio_streams) - len(excluded_global_indices)
-    channels = int(audio_streams[audio_rel].get("channels") or 2)
-    codec, codec_args = choose_clean_codec(src, channels, str(clean_cfg.get("codec", "auto")))
-    filt = build_mute_filter(ranges)
-
+    excluded_global_indices: list[int] = []
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y", "-i", str(src)]
-    cmd += ["-filter_complex", f"[0:a:{audio_rel}]{filt}[clean]"]
+
+    if clean_audio is not None:
+        audio_rel = clean_audio.audio_rel
+        existing = find_clean_audio_streams(probe, title)
+        replace = bool(clean_cfg.get("replace_existing_clean", True))
+        if existing and not replace:
+            raise RuntimeError(f"Clean track already exists and replace_existing_clean=false: {title}")
+        excluded_global_indices = [int(s["index"]) for s, _rel in existing] if replace else []
+        remaining_audio_count = len(audio_streams) - len(excluded_global_indices)
+        channels = int(audio_streams[audio_rel].get("channels") or 2)
+        codec, codec_args = choose_clean_codec(src, channels, str(clean_cfg.get("codec", "auto")))
+        filt = build_mute_filter(clean_audio.ranges)
+        cmd += ["-filter_complex", f"[0:a:{audio_rel}]{filt}[clean]"]
 
     # Plex does not reliably honor the MKV default-audio flag. It generally chooses
     # the first audio stream matching the account's preferred language instead.
     # When requested, insert CLEAN immediately before the first retained original
     # audio stream while preserving the relative order of every other input stream.
-    place_clean_first = bool(clean_cfg.get("place_clean_first", True))
-    clean_audio_rel = 0 if place_clean_first else remaining_audio_count
+    place_clean_first = clean_audio is not None and bool(clean_cfg.get("place_clean_first", True))
     clean_mapped = False
     for stream in sorted(probe.get("streams", []), key=lambda x: int(x.get("index", 0))):
         gi = int(stream.get("index", 0))
@@ -1433,49 +1449,81 @@ def remux_with_clean_track(src: Path, out: Path, audio_rel: int, probe: dict, ra
             cmd += ["-map", "[clean]"]
             clean_mapped = True
         cmd += ["-map", f"0:{gi}"]
-    if not clean_mapped:
+    if clean_audio is not None and not clean_mapped:
         cmd += ["-map", "[clean]"]
 
     cmd += ["-c", "copy"]
-    cmd += [f"-c:a:{clean_audio_rel}", codec]
-    if codec_args:
-        # Convert generic -b:a into stream-specific option.
-        for i in range(0, len(codec_args), 2):
-            opt, val = codec_args[i], codec_args[i + 1]
-            if opt == "-b:a":
-                cmd += [f"-b:a:{clean_audio_rel}", val]
-            else:
-                cmd += [opt, val]
-    cmd += [f"-metadata:s:a:{clean_audio_rel}", f"title={title}"]
-    # MP4/M4V stream names are exposed by ffprobe as handler_name rather than title.
-    # Write both fields so the CLEAN track is visible to players and can be validated.
-    if src.suffix.lower() in {".mp4", ".m4v"}:
-        cmd += [f"-metadata:s:a:{clean_audio_rel}", f"handler_name={title}"]
-    cmd += [f"-metadata:s:a:{clean_audio_rel}", f"language={clean_cfg.get('language', 'eng')}"]
-    if bool(clean_cfg.get("make_default", False)):
-        # Unset every original default and mark CLEAN default. This helps players that
-        # honor dispositions, while CLEAN-first handles Plex's language-first behavior.
-        total_audio_count = remaining_audio_count + 1
-        for i in range(total_audio_count):
-            cmd += [f"-disposition:a:{i}", "0"]
-        cmd += [f"-disposition:a:{clean_audio_rel}", "default"]
-    else:
-        cmd += [f"-disposition:a:{clean_audio_rel}", "0"]
+    if clean_audio is not None:
+        clean_audio_rel = 0 if place_clean_first else remaining_audio_count
+        cmd += [f"-c:a:{clean_audio_rel}", codec]
+        if codec_args:
+            # Convert generic -b:a into stream-specific option.
+            for i in range(0, len(codec_args), 2):
+                opt, val = codec_args[i], codec_args[i + 1]
+                if opt == "-b:a":
+                    cmd += [f"-b:a:{clean_audio_rel}", val]
+                else:
+                    cmd += [opt, val]
+        cmd += [f"-metadata:s:a:{clean_audio_rel}", f"title={title}"]
+        # MP4/M4V stream names are exposed by ffprobe as handler_name rather than title.
+        # Write both fields so the CLEAN track is visible to players and can be validated.
+        if src.suffix.lower() in {".mp4", ".m4v"}:
+            cmd += [f"-metadata:s:a:{clean_audio_rel}", f"handler_name={title}"]
+        cmd += [f"-metadata:s:a:{clean_audio_rel}", f"language={clean_cfg.get('language', 'eng')}"]
+        if bool(clean_cfg.get("make_default", False)):
+            # Unset every original default and mark CLEAN default. This helps players that
+            # honor dispositions, while CLEAN-first handles Plex's language-first behavior.
+            total_audio_count = remaining_audio_count + 1
+            for i in range(total_audio_count):
+                cmd += [f"-disposition:a:{i}", "0"]
+            cmd += [f"-disposition:a:{clean_audio_rel}", "default"]
+        else:
+            cmd += [f"-disposition:a:{clean_audio_rel}", "0"]
     cmd += [str(out)]
     run_ffmpeg_progress(cmd, duration_of(probe), progress_callback)
 
 
-def validate_output(src_probe: dict, out_probe: dict, cfg: dict) -> None:
+def remux_with_clean_track(src: Path, out: Path, audio_rel: int, probe: dict, ranges: list[tuple[float, float]], cfg: dict, progress_callback=None) -> None:
+    """Remux adding only a CLEAN audio track (the classic full-pipeline remux)."""
+    remux_clean_tracks(src, out, probe, cfg, clean_audio=CleanAudioRequest(audio_rel, ranges),
+                       progress_callback=progress_callback)
+
+
+def _audio_stream_signature(probe: dict) -> list[tuple[str, str, str, str]]:
+    """Identity of each audio stream that a stream-copy remux must leave unchanged."""
+    sig = []
+    for s in probe.get("streams", []):
+        if s.get("codec_type") != "audio":
+            continue
+        tags = s.get("tags", {}) or {}
+        sig.append((
+            str(s.get("codec_name", "")),
+            str(tags.get("language", "")),
+            str(tags.get("title", "")),
+            str(tags.get("handler_name", "")),
+        ))
+    return sig
+
+
+def validate_output(src_probe: dict, out_probe: dict, cfg: dict, expect_clean_audio: bool = True) -> None:
+    """Validate a CLEAN remux before it replaces the original.
+
+    With ``expect_clean_audio`` (the default) exactly one CLEAN audio track must exist
+    and the original audio streams (minus any replaced CLEAN) must be retained. Without
+    it, the remux only added other clean tracks, so every audio stream, including an
+    existing CLEAN audio, must come through unchanged.
+    """
     title = str(cfg["clean_track"].get("title", "English - CLEAN"))
-    clean = find_clean_audio_streams(out_probe, title)
-    if len(clean) != 1:
-        raise RuntimeError(f"Validation failed: expected exactly one clean track titled {title!r}, found {len(clean)}")
-    clean_stream, clean_rel = clean[0]
-    clean_cfg = cfg.get("clean_track", {})
-    if bool(clean_cfg.get("place_clean_first", True)) and clean_rel != 0:
-        raise RuntimeError(f"Validation failed: CLEAN audio was expected first but is audio stream {clean_rel}")
-    if bool(clean_cfg.get("make_default", False)) and not bool((clean_stream.get("disposition") or {}).get("default")):
-        raise RuntimeError("Validation failed: CLEAN audio was expected to be marked default")
+    if expect_clean_audio:
+        clean = find_clean_audio_streams(out_probe, title)
+        if len(clean) != 1:
+            raise RuntimeError(f"Validation failed: expected exactly one clean track titled {title!r}, found {len(clean)}")
+        clean_stream, clean_rel = clean[0]
+        clean_cfg = cfg.get("clean_track", {})
+        if bool(clean_cfg.get("place_clean_first", True)) and clean_rel != 0:
+            raise RuntimeError(f"Validation failed: CLEAN audio was expected first but is audio stream {clean_rel}")
+        if bool(clean_cfg.get("make_default", False)) and not bool((clean_stream.get("disposition") or {}).get("default")):
+            raise RuntimeError("Validation failed: CLEAN audio was expected to be marked default")
     src_v = [s for s in src_probe.get("streams", []) if s.get("codec_type") == "video"]
     out_v = [s for s in out_probe.get("streams", []) if s.get("codec_type") == "video"]
     if len(src_v) != len(out_v):
@@ -1487,6 +1535,10 @@ def validate_output(src_probe: dict, out_probe: dict, cfg: dict) -> None:
     tol = float(cfg["safety"].get("duration_tolerance_seconds", 2.0))
     if dur_a and dur_b and abs(dur_a - dur_b) > tol:
         raise RuntimeError(f"Validation failed: duration changed by {abs(dur_a-dur_b):.2f}s")
+    if not expect_clean_audio:
+        if _audio_stream_signature(src_probe) != _audio_stream_signature(out_probe):
+            raise RuntimeError("Validation failed: audio streams were expected to be unchanged")
+        return
     src_audio = [s for s in src_probe.get("streams", []) if s.get("codec_type") == "audio"]
     out_audio = [s for s in out_probe.get("streams", []) if s.get("codec_type") == "audio"]
     src_existing = find_clean_audio_streams(src_probe, title)

@@ -125,6 +125,78 @@ def mp4_clean_track_metadata_tests():
         print('MP4 CLEAN-first + default + handler_name validation test: PASS')
 
 
+def _probe(*streams, duration='10.0'):
+    return {'streams': [dict(st, index=i) for i, st in enumerate(streams)], 'format': {'duration': duration}}
+
+
+def _expect_validation_failure(src_probe, out_probe, cfg, **kwargs):
+    try:
+        pc.validate_output(src_probe, out_probe, cfg, **kwargs)
+    except RuntimeError:
+        return
+    raise AssertionError(f'validation unexpectedly passed: {kwargs} {out_probe}')
+
+
+def optional_clean_audio_validation_tests():
+    """Validation only expects a CLEAN audio track when one was requested."""
+    cfg = {'clean_track': {'title': 'English - CLEAN', 'place_clean_first': True, 'make_default': False},
+           'safety': {'duration_tolerance_seconds': 2.0}}
+    video = {'codec_type': 'video', 'codec_name': 'h264'}
+    eng = {'codec_type': 'audio', 'codec_name': 'eac3', 'tags': {'language': 'eng'}}
+    clean = {'codec_type': 'audio', 'codec_name': 'ac3', 'tags': {'title': 'English - CLEAN'}}
+    sub = {'codec_type': 'subtitle', 'codec_name': 'subrip'}
+
+    # Default behavior unchanged: a CLEAN audio track is required.
+    _expect_validation_failure(_probe(video, eng, sub), _probe(video, eng, sub), cfg)
+    pc.validate_output(_probe(video, eng, sub), _probe(video, clean, eng, sub), cfg)
+
+    # No CLEAN audio requested: audio streams must come through unchanged.
+    pc.validate_output(_probe(video, eng, sub), _probe(video, eng, sub), cfg, expect_clean_audio=False)
+    pc.validate_output(_probe(video, clean, eng, sub), _probe(video, clean, eng, sub), cfg, expect_clean_audio=False)
+    _expect_validation_failure(_probe(video, eng, sub), _probe(video, clean, eng, sub), cfg, expect_clean_audio=False)
+    _expect_validation_failure(_probe(video, clean, eng, sub), _probe(video, eng, sub), cfg, expect_clean_audio=False)
+    _expect_validation_failure(_probe(video, clean, eng), _probe(video, eng, clean), cfg, expect_clean_audio=False)
+    _expect_validation_failure(_probe(video, eng, sub), _probe(video, eng, sub, duration='20.0'), cfg, expect_clean_audio=False)
+    _expect_validation_failure(_probe(video, eng, sub), _probe(eng, sub), cfg, expect_clean_audio=False)
+    print('Optional CLEAN audio validation tests: PASS')
+
+
+def remux_without_clean_audio_tests():
+    """A remux asked for no CLEAN audio keeps every audio stream, including an existing CLEAN, as a copy."""
+    with tempfile.TemporaryDirectory(prefix='censorarr-remux-no-audio-') as td:
+        td = Path(td)
+        src = td / 'source.mkv'
+        out = td / 'output.mkv'
+        subprocess.run([
+            'ffmpeg', '-hide_banner', '-loglevel', 'error', '-y',
+            '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo',
+            '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=mono',
+            '-map', '0:a', '-map', '1:a', '-t', '0.5', '-c:a', 'aac',
+            '-metadata:s:a:0', 'title=English - CLEAN', '-metadata:s:a:0', 'language=eng',
+            '-metadata:s:a:1', 'title=English', '-metadata:s:a:1', 'language=eng',
+            '-disposition:a:0', 'default', '-disposition:a:1', '0',
+            str(src),
+        ], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        cfg = {
+            'clean_track': {
+                'title': 'English - CLEAN', 'language': 'eng',
+                'replace_existing_clean': True, 'codec': 'auto', 'place_clean_first': True, 'make_default': True,
+            },
+            'safety': {'duration_tolerance_seconds': 2.0},
+        }
+        src_probe = pc.ffprobe(src)
+        pc.remux_clean_tracks(src, out, src_probe, cfg, clean_audio=None)
+        out_probe = pc.ffprobe(out)
+        pc.validate_output(src_probe, out_probe, cfg, expect_clean_audio=False)
+        audio = [st for st in out_probe.get('streams', []) if st.get('codec_type') == 'audio']
+        titles = [str((st.get('tags') or {}).get('title', '')) for st in audio]
+        assert titles == ['English - CLEAN', 'English'], titles
+        assert [st.get('channels') for st in audio] == [2, 1], audio
+        assert bool((audio[0].get('disposition') or {}).get('default')), audio
+        assert not bool((audio[1].get('disposition') or {}).get('default')), audio
+        print('Remux without CLEAN audio keeps existing audio streams unchanged: PASS')
+
+
 def overall_progress_tests():
     assert pc._overall_progress('preparing', 0) == 0.0
     assert pc._overall_progress('preparing', 100) == 8.0
@@ -323,6 +395,8 @@ def main():
     mute_filter_tests()
     subtitle_tests(matcher)
     mp4_clean_track_metadata_tests()
+    optional_clean_audio_validation_tests()
+    remux_without_clean_audio_tests()
     overall_progress_tests()
     heartbeat_tests()
     precision_alignment_tests()

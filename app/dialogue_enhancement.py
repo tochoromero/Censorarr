@@ -229,8 +229,12 @@ def install(pc) -> None:
         original_remux(src, out, audio_rel, probe, ranges, cfg, progress_callback)
         _add_dialogue_track(pc, src, out, audio_rel, cfg, progress_callback)
 
-    def validate_with_dialogue(src_probe: dict, out_probe: dict, cfg: dict) -> None:
+    def validate_with_dialogue(src_probe: dict, out_probe: dict, cfg: dict, expect_clean_audio: bool = True) -> None:
         dcfg = cfg.get("dialogue_enhancement", {}) or {}
+        if not expect_clean_audio:
+            # Only remuxes that build CLEAN audio add the dialogue track.
+            original_validate(src_probe, out_probe, cfg, expect_clean_audio=False)
+            return
         if not bool(dcfg.get("enabled", False)):
             original_validate(src_probe, out_probe, cfg)
             return
