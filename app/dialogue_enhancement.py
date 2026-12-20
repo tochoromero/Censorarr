@@ -225,8 +225,11 @@ def install(pc) -> None:
         ranges: list[tuple[float, float]],
         cfg: dict,
         progress_callback=None,
+        **clean_tracks,
     ) -> None:
-        original_remux(src, out, audio_rel, probe, ranges, cfg, progress_callback)
+        # clean_tracks carries e.g. clean_subtitle= so the CLEAN subtitle rides in the same remux;
+        # the dialogue track is added afterwards by copying every stream of ``out``.
+        original_remux(src, out, audio_rel, probe, ranges, cfg, progress_callback, **clean_tracks)
         _add_dialogue_track(pc, src, out, audio_rel, cfg, progress_callback)
 
     def validate_with_dialogue(src_probe: dict, out_probe: dict, cfg: dict, expect_clean_audio: bool = True) -> None:
