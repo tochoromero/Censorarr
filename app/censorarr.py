@@ -1444,13 +1444,17 @@ def remux_clean_tracks(src: Path, out: Path, probe: dict, cfg: dict,
     audio_streams = [s for s in probe.get("streams", []) if s.get("codec_type") == "audio"]
     excluded_global_indices: list[int] = []
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y", "-i", str(src)]
+    mp4 = src.suffix.lower() in {".mp4", ".m4v"}
+    streams = sorted(probe.get("streams", []), key=lambda x: int(x.get("index", 0)))
     sub_cfg = cfg.get("clean_subtitle", {}) or {}
     sub_place_first = False
+    retained_subs: list[dict] = []
     if clean_subtitle is not None:
         cmd += ["-i", str(clean_subtitle.srt_path)]
         existing_subs = subassist.find_clean_subtitle_streams(probe, cfg)
         excluded_global_indices += [int(s["index"]) for s, _rel in existing_subs]
-        remaining_sub_count = sum(1 for s in probe.get("streams", []) if s.get("codec_type") == "subtitle") - len(existing_subs)
+        retained_subs = [st for st in streams if st.get("codec_type") == "subtitle"
+                         and int(st.get("index", 0)) not in excluded_global_indices]
         sub_place_first = bool(sub_cfg.get("place_first", True))
 
     if clean_audio is not None:
@@ -1475,7 +1479,7 @@ def remux_clean_tracks(src: Path, out: Path, probe: dict, cfg: dict,
     place_clean_first = clean_audio is not None and bool(clean_cfg.get("place_clean_first", True))
     clean_mapped = False
     sub_mapped = False
-    for stream in sorted(probe.get("streams", []), key=lambda x: int(x.get("index", 0))):
+    for stream in streams:
         gi = int(stream.get("index", 0))
         if gi in excluded_global_indices:
             continue
@@ -1506,7 +1510,7 @@ def remux_clean_tracks(src: Path, out: Path, probe: dict, cfg: dict,
         cmd += [f"-metadata:s:a:{clean_audio_rel}", f"title={title}"]
         # MP4/M4V stream names are exposed by ffprobe as handler_name rather than title.
         # Write both fields so the CLEAN track is visible to players and can be validated.
-        if src.suffix.lower() in {".mp4", ".m4v"}:
+        if mp4:
             cmd += [f"-metadata:s:a:{clean_audio_rel}", f"handler_name={title}"]
         cmd += [f"-metadata:s:a:{clean_audio_rel}", f"language={clean_cfg.get('language', 'eng')}"]
         if bool(clean_cfg.get("make_default", False)):
@@ -1519,36 +1523,29 @@ def remux_clean_tracks(src: Path, out: Path, probe: dict, cfg: dict,
         else:
             cmd += [f"-disposition:a:{clean_audio_rel}", "0"]
     if clean_subtitle is not None:
-        sub_rel = 0 if sub_place_first else remaining_sub_count
+        sub_rel = 0 if sub_place_first else len(retained_subs)
         sub_title = subassist.clean_subtitle_title(cfg)
-        mp4 = src.suffix.lower() in {".mp4", ".m4v"}
         cmd += [f"-c:s:{sub_rel}", "mov_text" if mp4 else "srt"]
         cmd += [f"-metadata:s:s:{sub_rel}", f"title={sub_title}"]
         if mp4:
             cmd += [f"-metadata:s:s:{sub_rel}", f"handler_name={sub_title}"]
         cmd += [f"-metadata:s:s:{sub_rel}", f"language={sub_cfg.get('language', 'eng')}"]
-        make_default = bool(sub_cfg.get("make_default", False))
-        if make_default:
+        if bool(sub_cfg.get("make_default", False)):
             # Clear default on every original subtitle (keeping forced and other flags)
             # so the CLEAN subtitle is the only default.
-            retained = [st for st in sorted(probe.get("streams", []), key=lambda x: int(x.get("index", 0)))
-                        if st.get("codec_type") == "subtitle" and int(st.get("index", 0)) not in excluded_global_indices]
-            for i, st in enumerate(retained):
+            for i, st in enumerate(retained_subs):
                 out_rel = i + 1 if sub_place_first else i
                 flags = [k for k, v in (st.get("disposition") or {}).items() if v and k in _COPYABLE_DISPOSITIONS]
                 cmd += [f"-disposition:s:{out_rel}", "+".join(flags) or "0"]
-            cmd += [f"-disposition:s:{sub_rel}", "default"]
+            clean_disposition = "default"
+        elif mp4 and not any((st.get("disposition") or {}).get("default") for st in retained_subs):
+            # The MP4 muxer always enables one subtitle track (ffprobe: "default") when none is
+            # default, picking the first subtitle, and no ffmpeg option prevents it. Give that
+            # flag to CLEAN so no original subtitle's flags change.
+            clean_disposition = "default"
         else:
-            cmd += [f"-disposition:s:{sub_rel}", "0"]
-        if mp4 and not make_default and remaining_sub_count > 0:
-            # The MP4 muxer always enables (ffprobe: "default") one track per type. If no
-            # retained subtitle is default, it would pick the first one, which may be CLEAN.
-            # Hand that flag to the first original subtitle instead (typically it moves off
-            # a replaced CLEAN subtitle that held it).
-            retained = [s for s in probe.get("streams", []) if s.get("codec_type") == "subtitle"
-                        and int(s.get("index", 0)) not in excluded_global_indices]
-            if not any((s.get("disposition") or {}).get("default") for s in retained):
-                cmd += [f"-disposition:s:{1 if sub_place_first else 0}", "default"]
+            clean_disposition = "0"
+        cmd += [f"-disposition:s:{sub_rel}", clean_disposition]
     cmd += [str(out)]
     run_ffmpeg_progress(cmd, duration_of(probe), progress_callback)
 
@@ -1621,14 +1618,17 @@ def validate_output(src_probe: dict, out_probe: dict, cfg: dict, expect_clean_au
         raise RuntimeError(f"Validation failed: expected {expected} audio streams, found {len(out_audio)}")
 
 
-def _subtitle_stream_signature(probe: dict, cfg: dict) -> list[tuple[str, str, str]]:
-    """Identity of each non-CLEAN subtitle stream that a remux must carry over unchanged."""
+def _subtitle_stream_signature(probe: dict, cfg: dict, with_default: bool = True) -> list[tuple]:
+    """Identity and flags of each non-CLEAN subtitle stream that a remux must carry over unchanged
+    (``with_default=False`` when ``make_default`` intentionally clears their default flag)."""
     sig = []
     for s in probe.get("streams", []):
-        if s.get("codec_type") != "subtitle" or subassist._is_clean_subtitle(s, cfg):
+        if s.get("codec_type") != "subtitle" or subassist.is_clean_subtitle(s, cfg):
             continue
         tags = s.get("tags", {}) or {}
-        sig.append((str(s.get("codec_name", "")), str(tags.get("language", "")), str(tags.get("title", ""))))
+        disp = s.get("disposition", {}) or {}
+        sig.append((str(s.get("codec_name", "")), str(tags.get("language", "")), str(tags.get("title", "")),
+                    bool(disp.get("forced")), bool(disp.get("default")) if with_default else None))
     return sig
 
 
@@ -1648,20 +1648,22 @@ def validate_clean_subtitle(src_probe: dict, out_probe: dict, cfg: dict) -> None
     if bool(sub_cfg.get("place_first", True)) and rel != 0:
         raise RuntimeError(f"Validation failed: CLEAN subtitle was expected first but is subtitle stream {rel}")
     disp = stream.get("disposition") or {}
-    out_subs = [s for s in out_probe.get("streams", []) if s.get("codec_type") == "subtitle"]
-    # MP4 always enables one subtitle track (reported as default), so a lone CLEAN subtitle
-    # (e.g. made from an external SRT) is necessarily default there.
-    mp4_lone_sub = len(out_subs) == 1 and str((out_probe.get("format") or {}).get("format_name", "")).startswith("mov,mp4")
-    if bool(disp.get("default")) != bool(sub_cfg.get("make_default", False)) and not mp4_lone_sub:
+    make_default = bool(sub_cfg.get("make_default", False))
+    others = [st for st in out_probe.get("streams", []) if st.get("codec_type") == "subtitle" and st is not stream]
+    others_default = any((st.get("disposition") or {}).get("default") for st in others)
+    # MP4 always enables one subtitle track (reported as default); when no original subtitle
+    # holds it, the remux gives it to CLEAN rather than change an original.
+    mp4 = str((out_probe.get("format") or {}).get("format_name", "")).startswith("mov,mp4")
+    expect_default = make_default or (mp4 and not others_default)
+    if bool(disp.get("default")) != expect_default:
         raise RuntimeError("Validation failed: CLEAN subtitle default flag does not match clean_subtitle.make_default")
     if bool(disp.get("forced")):
         raise RuntimeError("Validation failed: CLEAN subtitle must not be forced")
-    if bool(sub_cfg.get("make_default", False)):
-        others = [st for st in out_probe.get("streams", []) if st.get("codec_type") == "subtitle" and st is not stream]
-        if any((st.get("disposition") or {}).get("default") for st in others):
-            raise RuntimeError("Validation failed: another subtitle is still default although clean_subtitle.make_default is on")
-    if _subtitle_stream_signature(src_probe, cfg) != _subtitle_stream_signature(out_probe, cfg):
-        raise RuntimeError("Validation failed: original subtitle streams were not preserved")
+    if make_default and others_default:
+        raise RuntimeError("Validation failed: another subtitle is still default although clean_subtitle.make_default is on")
+    if (_subtitle_stream_signature(src_probe, cfg, with_default=not make_default)
+            != _subtitle_stream_signature(out_probe, cfg, with_default=not make_default)):
+        raise RuntimeError("Validation failed: original subtitle streams (or their flags) were not preserved")
 
 
 def preserve_metadata(src_stat: os.stat_result, temp_out: Path, cfg: dict) -> None:

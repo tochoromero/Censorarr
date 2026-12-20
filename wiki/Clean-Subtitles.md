@@ -86,13 +86,17 @@ During normal processing, Censorarr decides what to write after detection:
 
 If no usable subtitle exists, the CLEAN audio is still added as usual; the title just gets no CLEAN subtitle.
 
-Every remux keeps all original streams as they are. Before the original file is replaced, the output is validated: when a CLEAN subtitle is expected there must be exactly one, and every other subtitle track must still be present. A failed check leaves the original file in place, the same as for CLEAN audio. See [Safe replacement](Clean-Audio-Review-and-Safety.md#safe-replacement).
+Every remux keeps all original streams as they are. Before the original file is replaced, the output is validated: when a CLEAN subtitle is expected there must be exactly one, and every other subtitle track must still be present with its default and forced flags unchanged (only `make_default` clears their default flag). A failed check leaves the original file in place, the same as for CLEAN audio. See [Safe replacement](Clean-Audio-Review-and-Safety.md#safe-replacement).
 
 ### MKV and MP4
 
 - In MKV files the CLEAN subtitle is written as SRT.
 - In MP4 and M4V files it is written as `mov_text` (the subtitle format MP4 supports), and its name is also stored as the track's handler name.
-- MP4 players always turn on one subtitle track by default. When `make_default` is off, Censorarr keeps that flag on an original subtitle so the CLEAN subtitle is not chosen by accident. If the CLEAN subtitle is the only subtitle in an MP4 (for example, it was built from a subtitle file next to the media), it may still show as default.
+- The MP4 format always turns on (marks "default") one subtitle track when none is marked, and ffmpeg has no option to prevent this; setting every subtitle to "not default" still turns on the first one. Censorarr never changes the flags of your original subtitles, so when `make_default` is off:
+  - If an original subtitle is already the default, it stays the default and the CLEAN subtitle is not.
+  - If no original subtitle is the default (or there is none, for example when the CLEAN subtitle was built from a subtitle file next to the media), the CLEAN subtitle carries that flag instead of an original. Players that honor it may then show the CLEAN subtitle by default.
+
+  Validation accepts the default flag on the CLEAN subtitle only in that second case.
 
 ### Dry run and reports
 

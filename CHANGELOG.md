@@ -8,8 +8,8 @@
 - Normal processing adds the CLEAN subtitle in the same remux as the CLEAN audio. A title with no audio detections but profanity in its subtitle is remuxed with only the CLEAN subtitle and reported with the new `subtitle-only-clean` status.
 - Approving a review now also adds the CLEAN subtitle; review choices still apply to audio detections only.
 - New subtitles-only job that adds or replaces the CLEAN subtitle without transcription, keeping the existing CLEAN audio as-is. Start it per title (Clean subtitles), for a Library selection (Clean subtitles selected), or for the whole processed library from Settings (with a count and confirmation). Titles with no usable subtitle finish as `no-subtitle-source`; titles awaiting review are left for the review.
-- MP4/M4V files get the CLEAN subtitle as `mov_text` with a matching handler name; MKV files get SRT.
-- Output validation checks for exactly one CLEAN subtitle and that every original subtitle track is kept.
+- MP4/M4V files get the CLEAN subtitle as `mov_text` with a matching handler name; MKV files get SRT. Original subtitle flags are never changed: when no original MP4 subtitle is the default, the MP4 format's mandatory enabled subtitle is the CLEAN one.
+- Output validation checks for exactly one CLEAN subtitle and that every original subtitle track is kept with its default/forced flags.
 - New wiki page: CLEAN Subtitles.
 
 ## Unreleased — native Windows and shared worker fixes

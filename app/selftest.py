@@ -499,6 +499,52 @@ def pipeline_clean_subtitle_tests(matcher):
     print('Full pipeline CLEAN subtitle (audio+subs, subtitle-only, untouched, dry run, off): PASS')
 
 
+def _clear_mp4_track_enabled(path):
+    """Clear the "enabled" tkhd flag on every track but the first two (video, audio), the way some
+    non-ffmpeg muxers leave subtitle tracks; ffprobe then reports no default subtitle."""
+    data = bytearray(path.read_bytes())
+    i, n = 0, 0
+    while (i := data.find(b'tkhd', i)) >= 0:
+        n += 1
+        if n > 2:
+            data[i + 7] &= 0xFE
+        i += 4
+    path.write_bytes(bytes(data))
+
+
+def clean_subtitle_original_flags_validation_tests():
+    """Validation refuses a remux that changed an original subtitle's default/forced flags."""
+    cfg = pc.deep_merge(pc.DEFAULT_CONFIG, {'clean_subtitle': {'enabled': True}})
+    def sub(title, default=0, forced=0):
+        return {'codec_type': 'subtitle', 'codec_name': 'subrip', 'tags': {'title': title, 'language': 'eng'},
+                'disposition': {'default': default, 'forced': forced}}
+    def probe(*subs, fmt='matroska,webm'):
+        return {'format': {'format_name': fmt}, 'streams': list(subs)}
+    src = probe(sub('English'), sub('English SDH', forced=1))
+    pc.validate_clean_subtitle(src, probe(sub('English - CLEAN'), sub('English'), sub('English SDH', forced=1)), cfg)
+    for bad in (probe(sub('English - CLEAN'), sub('English', default=1), sub('English SDH', forced=1)),
+                probe(sub('English - CLEAN'), sub('English'), sub('English SDH'))):
+        try:
+            pc.validate_clean_subtitle(src, bad, cfg)
+        except RuntimeError as exc:
+            assert 'preserved' in str(exc), exc
+        else:
+            raise AssertionError('changed original subtitle flags were accepted')
+    # MP4 with no default original: CLEAN carries the muxer's forced flag; accepted.
+    mp4 = 'mov,mp4,m4a,3gp,3g2,mj2'
+    pc.validate_clean_subtitle(probe(sub('English'), fmt=mp4), probe(sub('English'), sub('English - CLEAN', default=1), fmt=mp4),
+                               pc.deep_merge(cfg, {'clean_subtitle': {'place_first': False}}))
+    # ...but not when an original already holds it.
+    try:
+        pc.validate_clean_subtitle(probe(sub('English', default=1), fmt=mp4),
+                                   probe(sub('English - CLEAN', default=1), sub('English', default=1), fmt=mp4), cfg)
+    except RuntimeError as exc:
+        assert 'default' in str(exc), exc
+    else:
+        raise AssertionError('a default CLEAN subtitle beside a default original was accepted')
+    print('CLEAN subtitle validation keeps original subtitle flags: PASS')
+
+
 def _track_name(st):
     tags = st.get('tags') or {}
     return tags.get('title') or tags.get('handler_name')
@@ -550,7 +596,20 @@ def clean_subtitles_mp4_job_tests(matcher):
         subs = _streams(pc.ffprobe(other), 'subtitle')
         assert [_track_name(st) for st in subs] == ['English - CLEAN', 'English'], subs
         assert _extract_sub_texts(other, 0) == EXPECTED_CLEAN_CUES
-        # MP4 always enables one subtitle track; it stays with the original, not the clean subtitle.
+        # MP4 always enables (reports as default) one subtitle track. The original English was not
+        # default and stays exactly so; the flag the stale CLEAN subtitle held stays on the CLEAN one.
+        assert [bool((st.get('disposition') or {}).get('default')) for st in subs] == [True, False], subs
+
+        # No original subtitle is enabled (a non-ffmpeg muxer) and CLEAN is placed last: the forced
+        # flag still goes to CLEAN, never to an original.
+        bare = td / 'NoDefault.mp4'
+        _make_media(bare, srt_text=SRT_WITH_PROFANITY)
+        _clear_mp4_track_enabled(bare)
+        assert not any((st.get('disposition') or {}).get('default') for st in _streams(pc.ffprobe(bare), 'subtitle'))
+        result = pc.clean_subtitles_file(bare, _clean_subtitle_cfg(td, clean_subtitle={'place_first': False}), matcher)
+        assert result['status'] == 'clean-subtitles-applied', result
+        subs = _streams(pc.ffprobe(bare), 'subtitle')
+        assert [_track_name(st) for st in subs] == ['English', 'English - CLEAN'], subs
         assert [bool((st.get('disposition') or {}).get('default')) for st in subs] == [False, True], subs
 
         # External SRT beside an MP4 without embedded subtitles: the clean subtitle is the only
@@ -1076,6 +1135,7 @@ def main():
     clean_subtitles_job_tests(matcher)
     clean_subtitle_placement_tests(matcher)
     clean_subtitles_mp4_job_tests(matcher)
+    clean_subtitle_original_flags_validation_tests()
     clean_subtitles_state_tests()
     clean_subtitles_start_gate_tests()
     embedded_clean_subtitle_record_tests(matcher)
