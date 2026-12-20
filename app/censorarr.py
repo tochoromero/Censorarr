@@ -363,6 +363,10 @@ def marker_write(media: Path, cfg: dict, status: str, rating: str|None=None, rep
     if not cfg.get("marker", {}).get("enabled", True) or cfg.get("dry_run", True): return
     mp=marker_path(media,cfg); data=marker_load(media,cfg); data.setdefault("files", {})
     data["files"][media.name] = {"done":True,"status":status,"rating":rating,"media_type":media_type_for(media,cfg),"fingerprint":fingerprint(media),"version":VERSION,"completed_at":time.strftime("%Y-%m-%dT%H:%M:%S%z"),"report":report}
+    marker_save(mp, data)
+
+def marker_save(mp: Path, data: dict) -> None:
+    """Atomically write marker ``data`` to the marker file ``mp``."""
     tmp=mp.with_suffix(mp.suffix+".tmp"); tmp.write_text(json.dumps(data,indent=2),encoding="utf-8"); os.replace(tmp,mp)
 
 def _plex_get(cfg: dict, path: str, rcfg: dict | None = None) -> dict:
@@ -1971,7 +1975,6 @@ def apply_clean_remux(path: Path, src_stat: os.stat_result, src_probe: dict, cfg
     temp_out = path.with_name(path.name + ".censorarr.tmp" + path.suffix)
     if temp_out.exists():
         temp_out.unlink()
-    validate = bool(cfg.get("safety", {}).get("validate_output", True))
     update_heartbeat("remuxing", str(path), progress=0)
     if kind == REMUX_CLEAN_AUDIO:
         logging.info("Building clean track (%d mute ranges)%s into temporary output", len(ranges),
@@ -1985,17 +1988,30 @@ def apply_clean_remux(path: Path, src_stat: os.stat_result, src_probe: dict, cfg
                            progress_callback=progress_callback, clean_subtitle=sub_req)
     else:
         raise ValueError(f"Nothing to remux for kind {kind!r}")
-    update_heartbeat("validating", str(path), progress=0)
+    validate_and_replace(path, temp_out, src_stat, src_probe, cfg,
+                         expect_clean_audio=kind == REMUX_CLEAN_AUDIO, expect_clean_subtitle=sub_req is not None)
+    if kind == REMUX_CLEAN_AUDIO:
+        logging.info("SUCCESS: added/replaced clean track%s: %s", " and CLEAN subtitle" if sub_req else "", path)
+        return "applied"
+    logging.info("SUCCESS: subtitle-only clean (CLEAN subtitle added/replaced): %s", path)
+    return SUBTITLE_ONLY_STATUS
+
+
+def validate_and_replace(path: Path, temp_out: Path, src_stat: os.stat_result, src_probe: dict, cfg: dict, *,
+                         expect_clean_audio: bool, expect_clean_subtitle: bool, **heartbeat_extra) -> None:
+    """Validate the CLEAN remux in ``temp_out`` and swap it in for ``path`` (keeping owner/mode
+    and the configured backup). ``temp_out`` is deleted if anything fails."""
+    update_heartbeat("validating", str(path), progress=0, **heartbeat_extra)
     try:
         out_probe = ffprobe(temp_out)
-        if validate:
-            if kind == REMUX_CLEAN_AUDIO:
+        if cfg.get("safety", {}).get("validate_output", True):
+            if expect_clean_audio:
                 validate_output(src_probe, out_probe, cfg)
             else:
                 validate_output(src_probe, out_probe, cfg, expect_clean_audio=False)
-            if sub_req is not None:
+            if expect_clean_subtitle:
                 validate_clean_subtitle(src_probe, out_probe, cfg)
-        update_heartbeat("validating", str(path), progress=100)
+        update_heartbeat("validating", str(path), progress=100, **heartbeat_extra)
         preserve_metadata(src_stat, temp_out, cfg)
         replace_with_output(path, temp_out, cfg)
     except Exception:
@@ -2005,11 +2021,6 @@ def apply_clean_remux(path: Path, src_stat: os.stat_result, src_probe: dict, cfg
         except OSError:
             pass
         raise
-    if kind == REMUX_CLEAN_AUDIO:
-        logging.info("SUCCESS: added/replaced clean track%s: %s", " and CLEAN subtitle" if sub_req else "", path)
-        return "applied"
-    logging.info("SUCCESS: subtitle-only clean (CLEAN subtitle added/replaced): %s", path)
-    return SUBTITLE_ONLY_STATUS
 
 
 def report_json_from_txt(report: str | Path) -> Path:
@@ -2208,13 +2219,8 @@ def clean_subtitles_file(path: Path, cfg: dict, matcher: ProfanityMatcher) -> di
             clean_subtitle=CleanSubtitleRequest(clean.srt_path),
             progress_callback=lambda pct: update_heartbeat("remuxing", str(path), progress=pct, clean_subtitles=True, masks=n),
         )
-        update_heartbeat("validating", str(path), progress=0, clean_subtitles=True)
-        out_probe = ffprobe(temp_out)
-        if cfg.get("safety", {}).get("validate_output", True):
-            validate_output(src_probe, out_probe, cfg, expect_clean_audio=False)
-            validate_clean_subtitle(src_probe, out_probe, cfg)
-        preserve_metadata(src_stat, temp_out, cfg)
-        replace_with_output(path, temp_out, cfg)
+        validate_and_replace(path, temp_out, src_stat, src_probe, cfg, expect_clean_audio=False,
+                             expect_clean_subtitle=True, clean_subtitles=True)
         logging.info("SUCCESS: added/replaced CLEAN subtitle (%d masks): %s", n, path)
         update_heartbeat("completed", str(path), progress=100, clean_subtitles=True, masks=n)
         return {"status": CLEAN_SUBTITLES_APPLIED_STATUS, "report": str(report), "masks": n}
@@ -2267,14 +2273,13 @@ def marker_refresh_after_clean_subtitles(media: Path, cfg: dict, old_fp: str, re
     """
     if not cfg.get("marker", {}).get("enabled", True) or cfg.get("dry_run", True):
         return
-    mp = marker_path(media, cfg)
     data = marker_load(media, cfg)
     entry = (data.get("files", {}) or {}).get(media.name)
     if not entry or entry.get("fingerprint") != old_fp:
         return
     entry["fingerprint"] = fingerprint(media)
     entry["clean_subtitle"] = record
-    tmp = mp.with_suffix(mp.suffix + ".tmp"); tmp.write_text(json.dumps(data, indent=2), encoding="utf-8"); os.replace(tmp, mp)
+    marker_save(marker_path(media, cfg), data)
 
 
 _OVERALL_STAGE_SPANS: dict[str, tuple[float, float]] = {
