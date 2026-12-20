@@ -18,7 +18,12 @@ def _payload_fn():
 
 
 def _save_fn():
-    return extract("_bool_into", "clean_subtitle_settings_into")["clean_subtitle_settings_into"]
+    return extract("_bool_into", "clean_subtitle_settings_into", variables={
+        "pc": SimpleNamespace(DEFAULT_CONFIG={"clean_subtitle": {
+            "enabled": False, "title": "English - CLEAN", "language": "eng", "mask_style": "asterisks",
+            "make_default": False, "place_first": True}}),
+        "subassist": SimpleNamespace(MASK_STYLES=("asterisks", "first_letter", "remove")),
+    })["clean_subtitle_settings_into"]
 
 
 class CleanSubtitleSettingsTests(unittest.TestCase):

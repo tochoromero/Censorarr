@@ -599,8 +599,8 @@ def clean_subtitle_backfill_status(count: bool = True) -> dict:
     """Availability (with reason) and, unless ``count`` is false, the backfill candidate count."""
     cfg = pc.load_config(CONFIG)
     reason = pc.clean_subtitle_unavailable_reason(cfg)
-    count = len(clean_subtitle_backfill_candidates(_clean_subtitle_backfill_history(cfg))) if count else None
-    return {"available": reason is None, "reason": reason, "count": count}
+    candidates = len(clean_subtitle_backfill_candidates(_clean_subtitle_backfill_history(cfg))) if count else None
+    return {"available": reason is None, "reason": reason, "count": candidates}
 
 
 def queue_clean_subtitle_backfill(confirm: bool) -> dict:
@@ -975,14 +975,14 @@ def clean_subtitle_settings_into(raw: dict, body: dict) -> None:
     """Merge a Settings ``clean_subtitle`` section into the raw config (strings trimmed,
     bools coerced, unknown mask styles fall back to asterisks, blank title to the default)."""
     body = body or {}; cs = raw.setdefault("clean_subtitle", {})
+    defaults = pc.DEFAULT_CONFIG["clean_subtitle"]
     _bool_into(cs, body, "enabled")
     for k in ("title", "language"):
         if k in body: cs[k] = str(body[k] or "").strip()
-    if "title" in cs and not cs["title"]: cs["title"] = "English - CLEAN"
-    if "language" in cs and not cs["language"]: cs["language"] = "eng"
+        if k in cs and not cs[k]: cs[k] = defaults[k]
     if "mask_style" in body:
         style = str(body["mask_style"] or "").strip()
-        cs["mask_style"] = style if style in ("asterisks", "first_letter", "remove") else "asterisks"
+        cs["mask_style"] = style if style in subassist.MASK_STYLES else defaults["mask_style"]
     for k in ("make_default", "place_first"): _bool_into(cs, body, k)
 
 
