@@ -1419,6 +1419,11 @@ class CleanSubtitleRequest:
     srt_path: Path
 
 
+# Subtitle dispositions re-applied when the CLEAN subtitle takes over "default".
+_COPYABLE_DISPOSITIONS = ("forced", "hearing_impaired", "visual_impaired", "comment", "lyrics", "karaoke",
+                          "original", "dub", "captions", "descriptions", "metadata")
+
+
 def remux_clean_tracks(src: Path, out: Path, probe: dict, cfg: dict,
                        clean_audio: CleanAudioRequest | None = None, progress_callback=None,
                        clean_subtitle: CleanSubtitleRequest | None = None) -> None:
@@ -1520,7 +1525,18 @@ def remux_clean_tracks(src: Path, out: Path, probe: dict, cfg: dict,
         if mp4:
             cmd += [f"-metadata:s:s:{sub_rel}", f"handler_name={sub_title}"]
         cmd += [f"-metadata:s:s:{sub_rel}", f"language={sub_cfg.get('language', 'eng')}"]
-        cmd += [f"-disposition:s:{sub_rel}", "default" if bool(sub_cfg.get("make_default", False)) else "0"]
+        if bool(sub_cfg.get("make_default", False)):
+            # Clear default on every original subtitle (keeping forced and other flags)
+            # so the CLEAN subtitle is the only default.
+            retained = [st for st in sorted(probe.get("streams", []), key=lambda x: int(x.get("index", 0)))
+                        if st.get("codec_type") == "subtitle" and int(st.get("index", 0)) not in excluded_global_indices]
+            for i, st in enumerate(retained):
+                out_rel = i + 1 if sub_place_first else i
+                flags = [k for k, v in (st.get("disposition") or {}).items() if v and k in _COPYABLE_DISPOSITIONS]
+                cmd += [f"-disposition:s:{out_rel}", "+".join(flags) or "0"]
+            cmd += [f"-disposition:s:{sub_rel}", "default"]
+        else:
+            cmd += [f"-disposition:s:{sub_rel}", "0"]
     cmd += [str(out)]
     run_ffmpeg_progress(cmd, duration_of(probe), progress_callback)
 
@@ -1620,6 +1636,10 @@ def validate_clean_subtitle(src_probe: dict, out_probe: dict, cfg: dict) -> None
         raise RuntimeError("Validation failed: CLEAN subtitle default flag does not match clean_subtitle.make_default")
     if bool(disp.get("forced")):
         raise RuntimeError("Validation failed: CLEAN subtitle must not be forced")
+    if bool(sub_cfg.get("make_default", False)):
+        others = [st for st in out_probe.get("streams", []) if st.get("codec_type") == "subtitle" and st is not stream]
+        if any((st.get("disposition") or {}).get("default") for st in others):
+            raise RuntimeError("Validation failed: another subtitle is still default although clean_subtitle.make_default is on")
     if _subtitle_stream_signature(src_probe, cfg) != _subtitle_stream_signature(out_probe, cfg):
         raise RuntimeError("Validation failed: original subtitle streams were not preserved")
 

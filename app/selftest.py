@@ -328,6 +328,39 @@ def clean_subtitles_job_tests(matcher):
     print('Subtitles-only CLEAN subtitle job end to end (MKV): PASS')
 
 
+def _set_sub_default(path, rel):
+    """Re-mux in place so subtitle stream ``rel`` carries the default disposition."""
+    tmp = path.with_name('default-' + path.name)
+    subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-i', str(path), '-map', '0', '-c', 'copy',
+                    f'-disposition:s:{rel}', 'default', str(tmp)], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    tmp.replace(path)
+
+
+def clean_subtitle_placement_tests(matcher):
+    """make_default and place_first settings on the subtitles-only job."""
+    def sub_summary(path):
+        return [((st.get('tags') or {}).get('title'), bool((st.get('disposition') or {}).get('default')))
+                for st in _streams(pc.ffprobe(path), 'subtitle')]
+
+    with tempfile.TemporaryDirectory(prefix='censorarr-clean-subs-place-') as td, mock.patch.object(pc, 'update_heartbeat'):
+        td = Path(td)
+        media = td / 'Default.mkv'
+        _make_media(media, srt_text=SRT_WITH_PROFANITY)
+        _set_sub_default(media, 0)
+        assert sub_summary(media) == [('English', True)], sub_summary(media)
+        result = pc.clean_subtitles_file(media, _clean_subtitle_cfg(td, clean_subtitle={'make_default': True}), matcher)
+        assert result['status'] == 'clean-subtitles-applied', result
+        assert sub_summary(media) == [('English - CLEAN', True), ('English', False)], sub_summary(media)
+
+        last = td / 'Last.mkv'
+        _make_media(last, srt_text=SRT_WITH_PROFANITY, existing_clean_srt='1\n00:00:01,000 --> 00:00:02,000\nstale\n\n')
+        result = pc.clean_subtitles_file(last, _clean_subtitle_cfg(td, clean_subtitle={'place_first': False}), matcher)
+        assert result['status'] == 'clean-subtitles-applied', result
+        assert sub_summary(last) == [('English', False), ('English - CLEAN', False)], sub_summary(last)
+        assert _extract_sub_texts(last, 1) == EXPECTED_CLEAN_CUES
+    print('CLEAN subtitle make_default / place_first placement: PASS')
+
+
 def clean_subtitles_state_tests():
     """A subtitles-only remux keeps the file's existing completion record valid."""
     rec = {'status': 'clean-subtitles-applied', 'masks': 3}
@@ -674,6 +707,7 @@ def main():
     clean_subtitle_mask_style_tests(matcher)
     clean_subtitle_config_tests()
     clean_subtitles_job_tests(matcher)
+    clean_subtitle_placement_tests(matcher)
     clean_subtitles_state_tests()
     mp4_clean_track_metadata_tests()
     optional_clean_audio_validation_tests()
