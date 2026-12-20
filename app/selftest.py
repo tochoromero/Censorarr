@@ -574,6 +574,93 @@ def clean_subtitles_mp4_job_tests(matcher):
     print('Subtitles-only CLEAN subtitle job end to end (MP4/M4V mov_text): PASS')
 
 
+def _review(media, cfg, matcher, words, excluded=None, pass_matcher=True):
+    """Analyze in review mode, then apply the review (excluding the given detection indices)."""
+    review_cfg = pc.deep_merge(cfg, {'review_mode': {'enabled': True}})
+    pending = _process(media, review_cfg, matcher, words)
+    assert pending['status'] == 'awaiting-review', pending
+    kwargs = {'matcher': matcher} if pass_matcher else {}
+    with mock.patch.object(pc, 'update_heartbeat'):
+        return pc.apply_report_to_file(media, pending['report'], cfg, excluded or [], **kwargs)
+
+
+def review_clean_subtitle_tests(matcher):
+    """Approving a review adds the CLEAN subtitle in the same remux as CLEAN audio (or alone)."""
+    with tempfile.TemporaryDirectory(prefix='censorarr-review-subs-') as td:
+        td = Path(td)
+        cfg = _pipeline_cfg(td)
+
+        # Approved audio detections: CLEAN audio and CLEAN subtitle together.
+        both = td / 'Both.mkv'
+        _make_media(both, srt_text=SRT_WITH_PROFANITY)
+        original_cues = _extract_sub_texts(both, 0)
+        result = _review(both, cfg, matcher, PROFANE_WORDS)
+        assert result['status'] == 'applied', result
+        probe = pc.ffprobe(both)
+        assert _titles(probe, 'audio') == ['English - CLEAN', 'English'], _titles(probe, 'audio')
+        assert _titles(probe, 'subtitle') == ['English - CLEAN', 'English'], _titles(probe, 'subtitle')
+        assert _extract_sub_texts(both, 0) == EXPECTED_CLEAN_CUES
+        assert _extract_sub_texts(both, 1) == original_cues
+        report = _report(result)
+        assert report['review']['approved_mute_ranges'] == 1, report['review']
+        cs = report['clean_subtitle']
+        assert cs['subtitles_only'] is False and cs['mask_count'] == 5, cs
+        assert result['clean_subtitle_masks'] == 5, result
+
+        # Exclusions apply to audio only: every audio detection excluded, the subtitle is still
+        # fully masked, so the approval is a subtitle-only clean.
+        excl = td / 'Excluded.mkv'
+        _make_media(excl, srt_text=SRT_WITH_PROFANITY)
+        src_audio = _streams(pc.ffprobe(excl), 'audio')
+        n = len(_report(_process(excl, pc.deep_merge(cfg, {'review_mode': {'enabled': True}}), matcher, PROFANE_WORDS))['detections'])
+        assert n >= 1
+        result = _review(excl, cfg, matcher, PROFANE_WORDS, excluded=list(range(n)))
+        assert result['status'] == 'subtitle-only-clean', result
+        probe = pc.ffprobe(excl)
+        assert _titles(probe, 'audio') == ['English'], _titles(probe, 'audio')
+        assert [a.get('codec_name') for a in _streams(probe, 'audio')] == [a.get('codec_name') for a in src_audio]
+        assert _titles(probe, 'subtitle') == ['English - CLEAN', 'English'], _titles(probe, 'subtitle')
+        assert _extract_sub_texts(excl, 0) == EXPECTED_CLEAN_CUES
+        cs = _report(result)['clean_subtitle']
+        assert cs['subtitles_only'] is True and cs['mask_count'] == 5, cs
+
+        # Nothing approved and nothing to mask: file untouched.
+        plain = td / 'Plain.mkv'
+        _make_media(plain, srt_text=PLAIN_SRT)
+        before = plain.read_bytes()
+        result = _review(plain, cfg, matcher, [])
+        assert result['status'] == 'no-detections', result
+        assert plain.read_bytes() == before
+
+        # Feature off: CLEAN audio only, exactly as before (matcher not even needed).
+        off_cfg = _pipeline_cfg(td, clean_subtitle={'enabled': False})
+        off = td / 'Off.mkv'
+        _make_media(off, srt_text=SRT_WITH_PROFANITY)
+        result = _review(off, off_cfg, matcher, PROFANE_WORDS, pass_matcher=False)
+        assert result['status'] == 'applied', result
+        probe = pc.ffprobe(off)
+        assert _titles(probe, 'audio') == ['English - CLEAN', 'English'], _titles(probe, 'audio')
+        assert _titles(probe, 'subtitle') == ['English'], _titles(probe, 'subtitle')
+        assert 'clean_subtitle' not in _report(result)
+        off2 = td / 'Off2.mkv'
+        _make_media(off2, srt_text=SRT_WITH_PROFANITY)
+        before = off2.read_bytes()
+        result = _review(off2, off_cfg, matcher, [], pass_matcher=False)
+        assert result['status'] == 'no-detections', result
+        assert off2.read_bytes() == before
+    print('Review apply CLEAN subtitle (audio+subs, exclusions, untouched, off): PASS')
+
+
+def clean_subtitles_awaiting_review_tests():
+    """A subtitles-only job declines a title awaiting review (its remux would invalidate the review)."""
+    reason = pc.clean_subtitles_decline_reason({'status': 'awaiting-review', 'report': 'r.txt'})
+    assert reason and 'review' in reason.lower(), reason
+    assert pc.clean_subtitles_decline_reason(None) is None
+    assert pc.clean_subtitles_decline_reason({'status': 'applied'}) is None
+    assert pc.clean_subtitles_decline_reason({'status': 'no-detections'}) is None
+    print('Clean subtitles job declines titles awaiting review: PASS')
+
+
 def clean_subtitles_state_tests():
     """A subtitles-only remux keeps the file's existing completion record valid."""
     rec = {'status': 'clean-subtitles-applied', 'masks': 3}
@@ -923,7 +1010,9 @@ def main():
     clean_subtitle_placement_tests(matcher)
     clean_subtitles_mp4_job_tests(matcher)
     clean_subtitles_state_tests()
+    clean_subtitles_awaiting_review_tests()
     pipeline_clean_subtitle_tests(matcher)
+    review_clean_subtitle_tests(matcher)
     mp4_clean_track_metadata_tests()
     optional_clean_audio_validation_tests()
     remux_without_clean_audio_tests()

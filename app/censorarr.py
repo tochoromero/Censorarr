@@ -2012,8 +2012,15 @@ def report_json_from_txt(report: str | Path) -> Path:
     return p.with_suffix(".json") if p.suffix.lower() == ".txt" else p
 
 
-def apply_report_to_file(path: Path, report: str | Path, cfg: dict, excluded_indices: list[int] | None = None) -> dict:
-    """Apply an already-analyzed report without retranscribing the movie."""
+def apply_report_to_file(path: Path, report: str | Path, cfg: dict, excluded_indices: list[int] | None = None,
+                         matcher: ProfanityMatcher | None = None) -> dict:
+    """Apply an already-analyzed report without retranscribing the movie.
+
+    Review exclusions apply to audio detections only. With CLEAN subtitles available
+    (and a ``matcher``), the subtitle is re-extracted and re-masked now and embedded in
+    the same remux as the CLEAN audio, or alone (``SUBTITLE_ONLY_STATUS``) when no audio
+    ranges were approved but the subtitle has matches, the same rules as normal processing.
+    """
     rp = report_json_from_txt(report)
     if not rp.exists():
         raise RuntimeError(f"Analysis JSON report not found: {rp}")
@@ -2040,33 +2047,38 @@ def apply_report_to_file(path: Path, report: str | Path, cfg: dict, excluded_ind
     ranges = merge_mute_ranges(
         dets, cfg, words=list(payload.get("transcript_words") or []), audio_path=precision_audio
     )
-    if not ranges:
-        return {"status": "no-detections", "report": str(Path(report)), "detections": 0}
-    src_stat = path.stat(); probe = ffprobe(path)
-    temp_out = path.with_name(path.name + ".censorarr.tmp" + path.suffix)
-    if temp_out.exists(): temp_out.unlink()
-    logging.info("REVIEW APPLY: building CLEAN track with %d approved mute ranges", len(ranges))
-    update_heartbeat("remuxing", str(path), progress=None, mute_ranges=len(ranges), review_apply=True)
-    remux_with_clean_track(path, temp_out, audio_rel, probe, ranges, cfg)
-    out_probe = ffprobe(temp_out)
-    if cfg.get("safety", {}).get("validate_output", True):
-        validate_output(probe, out_probe, cfg)
-    preserve_metadata(src_stat, temp_out, cfg)
-    if cfg.get("safety", {}).get("backup_original", False):
-        backup = path.with_name(path.name + ".preclean.bak")
-        if backup.exists(): raise RuntimeError(f"Backup already exists: {backup}")
-        os.replace(path, backup)
-        try: os.replace(temp_out, path)
-        except Exception:
-            os.replace(backup, path); raise
-    else:
-        os.replace(temp_out, path)
+    workdir = None
+    clean_sub = None
+    try:
+        if matcher is not None and clean_subtitle_unavailable_reason(cfg) is None:
+            workdir = _work_dir("censorarr-review-")
+            clean_sub = build_clean_subtitle(path, ffprobe(path), cfg, matcher, workdir)
+        kind = clean_remux_kind(ranges, clean_sub)
+        if kind is None:
+            return {"status": "no-detections", "report": str(Path(report)), "detections": 0}
+        src_stat = path.stat(); probe = ffprobe(path)
+        logging.info("REVIEW APPLY: building CLEAN %s with %d approved mute ranges",
+                     "track" if kind == REMUX_CLEAN_AUDIO else "subtitle", len(ranges))
+        update_heartbeat("remuxing", str(path), progress=None, mute_ranges=len(ranges), review_apply=True)
+        status = apply_clean_remux(
+            path, src_stat, probe, cfg, kind, audio_rel=audio_rel, ranges=ranges, clean_sub=clean_sub,
+            progress_callback=lambda pct: update_heartbeat("remuxing", str(path), progress=pct,
+                                                           mute_ranges=len(ranges), review_apply=True),
+        )
+    finally:
+        if workdir is not None:
+            shutil.rmtree(workdir, ignore_errors=True)
     payload["review"] = {"applied_at": time.time(), "excluded_indices": sorted(excluded),
                          "approved_detections": len(dets), "approved_mute_ranges": len(ranges)}
     payload["dry_run"] = False
+    if clean_sub is not None:
+        payload["clean_subtitle"] = clean_sub.report_section(subtitles_only=kind == REMUX_SUBTITLE_ONLY)
     rp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    logging.info("SUCCESS: review-approved CLEAN track applied: %s", path)
-    return {"status": "applied", "report": str(Path(report)), "detections": len(dets)}
+    logging.info("SUCCESS: review approval applied (%s): %s", status, path)
+    result = {"status": status, "report": str(Path(report)), "detections": len(dets)}
+    if clean_sub is not None:
+        result["clean_subtitle_masks"] = len(clean_sub.masks)
+    return result
 
 
 def clean_subtitle_unavailable_reason(cfg: dict) -> str | None:
@@ -2196,6 +2208,20 @@ def clean_subtitles_file(path: Path, cfg: dict, matcher: ProfanityMatcher) -> di
                 temp_out.unlink()
         except OSError:
             pass
+
+
+CLEAN_SUBTITLES_DECLINED_STATUS = "clean-subtitles-declined"
+
+
+def clean_subtitles_decline_reason(entry: dict | None) -> str | None:
+    """Why a subtitles-only job must leave this title alone, or None.
+
+    A title awaiting review is declined: the remux would change its fingerprint and the
+    pending review would refuse to apply. Approving the review adds the CLEAN subtitle.
+    """
+    if (entry or {}).get("status") == "awaiting-review":
+        return "Title is awaiting review; approving the review adds the CLEAN subtitle"
+    return None
 
 
 def record_clean_subtitles_state(entry: dict | None, record: dict, *, old_fp: str, new_fp: str, media_type: str) -> dict:
@@ -2656,12 +2682,12 @@ def daemon(cfg: dict, args: argparse.Namespace) -> None:
         rating = old.get("rating")
         started = time.time()
         try:
-            result = apply_report_to_file(p, report, cfg, list(job.get("excluded_indices") or []))
+            result = apply_report_to_file(p, report, cfg, list(job.get("excluded_indices") or []), matcher=matcher)
             state["files"][key] = {**old, "fingerprint": fingerprint(p), "config_signature": sig,
                                    "status": result.get("status"), "time": time.time(), "report": result.get("report"),
                                    "processing_seconds": max(0.0, time.time()-started), "review_applied": True}
             state_save(state_path, state)
-            if result.get("status") in {"applied", "no-detections"}:
+            if result.get("status") in {"applied", "no-detections", SUBTITLE_ONLY_STATUS}:
                 marker_write(p, cfg, str(result.get("status")), rating=rating, report=result.get("report"))
                 after_success(p, cfg, str(result.get("status")), rating, result.get("report"))
         except Exception as exc:
@@ -2685,7 +2711,12 @@ def daemon(cfg: dict, args: argparse.Namespace) -> None:
         old = state["files"].get(key)
         started = time.time()
         try:
-            result = clean_subtitles_file(p, cfg, matcher)
+            declined = clean_subtitles_decline_reason(old)
+            if declined:
+                logging.info("Clean subtitles declined for %s: %s", p, declined)
+                result = {"status": CLEAN_SUBTITLES_DECLINED_STATUS, "reason": declined, "masks": 0}
+            else:
+                result = clean_subtitles_file(p, cfg, matcher)
             status = str(result.get("status"))
             record = {"status": status, "time": time.time(), "report": result.get("report"),
                       "masks": result.get("masks"), "processing_seconds": max(0.0, time.time() - started)}
