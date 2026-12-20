@@ -128,19 +128,19 @@ There are three ways to start subtitles-only jobs:
 - Respects dry run.
 - Finishes with `no-subtitle-source` when the title has no usable subtitle, so the queue keeps moving.
 - Runs through the normal queue one file at a time.
-- Follows the automatic start rules: it waits for the processing schedule and, if Plex playback gating is on, while Plex is playing.
+- Waits while Plex is playing, if Plex playback gating is on, like other jobs. Other manual jobs queued behind it still run meanwhile. Like other manual jobs, it does not wait for the processing schedule.
 - Can be stopped with **Stop current**.
 - Refreshes Plex afterwards like other jobs, so the new track shows up.
 - Writes its own report (`...-clean-subtitles.json` and `.txt`), so the original CLEAN audio report is not overwritten.
 - Does not change a title's Library status. A title that was never processed still shows as not processed, and the scanner still processes it normally later.
 
-A title that is **awaiting review** is not changed by a subtitles-only job; the job is recorded as declined. Approving the review adds the CLEAN subtitle instead.
+A title that is **awaiting review** is not changed by a subtitles-only job. The **Clean subtitles** button refuses it with that reason, and a selection or backfill skips it and tells you which titles were skipped. Approving the review adds the CLEAN subtitle instead.
 
 ### Which titles the backfill queues
 
-The backfill includes titles whose last result was a finished CLEAN audio track, an existing CLEAN track, or no detections. It leaves out titles that are awaiting review, failed, were cancelled, or have not been processed yet, and titles where a subtitles-only job already added a CLEAN subtitle.
+The backfill includes titles whose last result was a finished CLEAN audio track, an existing CLEAN track, or no detections. It leaves out titles that are awaiting review, failed, were cancelled, or have not been processed yet, and titles that already got a CLEAN subtitle, whether from a subtitles-only job, normal processing or a review approval.
 
-The count comes from Censorarr's saved results, not from reading every file. A title that already got its CLEAN subtitle during normal processing or a review approval can still be listed. Running it again is harmless: the CLEAN subtitle is simply replaced.
+The count comes from Censorarr's saved results, not from reading every file.
 
 The scanner does not start a backfill on its own when you turn the feature on. You choose when to run it.
 
