@@ -15,16 +15,21 @@ class FakeHTTPException(Exception):
         self.detail = detail
 
 
+def _decline(entry):
+    return "Title is awaiting review" if (entry or {}).get("status") == "awaiting-review" else None
+
+
 def _pc(reason=None):
     return SimpleNamespace(load_config=lambda _p: {}, clean_subtitle_unavailable_reason=lambda _cfg: reason,
-                           CLEAN_SUBTITLES_MODE="clean-subtitles")
+                           clean_subtitles_decline_reason=_decline, CLEAN_SUBTITLES_MODE="clean-subtitles")
 
 
 class BulkCleanSubtitlesTests(unittest.TestCase):
-    def _ns(self, reason=None):
+    def _ns(self, reason=None, rows=None):
         queued, reset = [], []
         ns = extract("run_bulk_action", "queue_clean_subtitles", variables={
             "HTTPException": FakeHTTPException, "CONFIG": Path("config.yaml"), "pc": _pc(reason),
+            "state_row_for": lambda p: (rows or {}).get(str(p), {}),
             "queue_process": lambda p, mode="process": queued.append((p, mode)) or {"path": str(p), "mode": mode},
             "reset_one": reset.append,
         })
@@ -44,6 +49,14 @@ class BulkCleanSubtitlesTests(unittest.TestCase):
         self.assertEqual(err.exception.status_code, 409)
         self.assertIn("Subtitle Assist", err.exception.detail)
         self.assertEqual(queued, [])
+
+    def test_titles_awaiting_review_are_skipped_with_a_reason(self):
+        bulk, queued, _ = self._ns(rows={"/media/A.mkv": {"status": "awaiting-review"}})
+        result = bulk("clean-subtitles", [Path("/media/A.mkv"), Path("/media/B.mkv")])
+        self.assertEqual(queued, [(Path("/media/B.mkv"), "clean-subtitles")])
+        self.assertEqual(result["count"], 1)
+        self.assertEqual([x["path"] for x in result["skipped"]], ["/media/A.mkv"])
+        self.assertIn("review", result["skipped"][0]["reason"])
 
     def test_existing_actions_still_work(self):
         bulk, queued, reset = self._ns()
@@ -94,6 +107,7 @@ class BackfillEndpointTests(unittest.TestCase):
             "HTTPException": FakeHTTPException, "CONFIG": Path("config.yaml"), "pc": _pc(reason),
             "queue_process": lambda p, mode="process": queued.append((p, mode)) or {"path": str(p), "mode": mode},
             "_clean_subtitle_backfill_history": lambda _cfg: dict(HISTORY if history is None else history),
+            "state_row_for": lambda p: (HISTORY if history is None else history).get(str(p), {}),
         })
         return ns, queued
 

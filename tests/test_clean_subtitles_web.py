@@ -27,13 +27,16 @@ def _json_io():
 
 
 class QueueMediaJobTests(unittest.TestCase):
-    def _ns(self, reason=None):
+    def _ns(self, reason=None, rows=None):
         queued = []
         ns = extract("queue_media_job", variables={
             "HTTPException": FakeHTTPException,
             "CONFIG": Path("config.yaml"),
             "pc": SimpleNamespace(load_config=lambda _p: {}, clean_subtitle_unavailable_reason=lambda _cfg: reason,
+                                  clean_subtitles_decline_reason=lambda e: "Title is awaiting review"
+                                  if (e or {}).get("status") == "awaiting-review" else None,
                                   CLEAN_SUBTITLES_MODE="clean-subtitles"),
+            "state_row_for": lambda p: (rows or {}).get(str(p), {}),
             "queue_process": lambda p, mode="process": queued.append((p, mode)) or {"path": str(p), "mode": mode},
         })
         return ns["queue_media_job"], queued
@@ -56,6 +59,16 @@ class QueueMediaJobTests(unittest.TestCase):
         self.assertEqual(err.exception.status_code, 409)
         self.assertIn("disabled", err.exception.detail)
         self.assertEqual(queued, [])
+
+    def test_clean_subtitles_refused_for_a_title_awaiting_review(self):
+        queue, queued = self._ns(rows={"/media/Movie.mkv": {"status": "awaiting-review"}})
+        with self.assertRaises(FakeHTTPException) as err:
+            queue(Path("/media/Movie.mkv"), "clean-subtitles")
+        self.assertEqual(err.exception.status_code, 409)
+        self.assertIn("review", err.exception.detail)
+        self.assertEqual(queued, [])
+        queue(Path("/media/Movie.mkv"), None)  # a normal Process is still allowed
+        self.assertEqual(queued, [(Path("/media/Movie.mkv"), "process")])
 
     def test_unknown_mode_rejected(self):
         queue, queued = self._ns()

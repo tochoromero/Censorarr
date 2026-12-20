@@ -26,7 +26,11 @@
     if(!confirm('Clean subtitles for '+paths.length+' selected title(s)?\n\nAdds or replaces the CLEAN subtitle track without re-transcribing. CLEAN audio and every other track are kept as-is.'))return;
     try{
       const result=await request('/api/bulk',{method:'POST',body:JSON.stringify({action:'clean-subtitles',paths})});
-      afterQueue();return result;
+      afterQueue();
+      const skipped=result.skipped||[];
+      if(skipped.length)alert('Queued '+result.count+' CLEAN subtitle job(s). Skipped '+skipped.length+':\n\n'+
+        skipped.map(x=>x.path.split('/').pop()+': '+x.reason).join('\n'));
+      return result;
     }catch(e){alert('Could not queue CLEAN subtitle jobs:\n\n'+(e?.message||String(e)))}
   };
   function addBulkButton(){
@@ -50,7 +54,8 @@
       if(!status.count){if(note)note.textContent='Every processed title already has a CLEAN subtitle.';return}
       if(!confirm('Queue CLEAN subtitle jobs for '+status.count+' processed title(s) without a CLEAN subtitle?\n\nJobs run one at a time through the normal queue, without re-transcribing, and can be stopped.')){if(note)note.textContent='Nothing queued.';return}
       const result=await request('/api/clean-subtitles/backfill',{method:'POST',body:JSON.stringify({confirm:true})});
-      if(note)note.textContent='Queued '+result.count+' CLEAN subtitle job(s).';
+      const skipped=(result.skipped||[]).length;
+      if(note)note.textContent='Queued '+result.count+' CLEAN subtitle job(s).'+(skipped?' Skipped '+skipped+' (awaiting review).':'');
       afterQueue();
     }catch(e){if(note)note.textContent='Backfill failed: '+(e?.message||String(e))}
     finally{refreshAvailability()}

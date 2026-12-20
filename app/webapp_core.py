@@ -489,7 +489,8 @@ def queue_media_job(p: Path, mode: str | None) -> dict:
     """Queue a per-file job: ``process`` (default) or the subtitles-only ``clean-subtitles``."""
     mode = str(mode or "process")
     if mode == pc.CLEAN_SUBTITLES_MODE:
-        reason = pc.clean_subtitle_unavailable_reason(pc.load_config(CONFIG))
+        reason = (pc.clean_subtitle_unavailable_reason(pc.load_config(CONFIG))
+                  or pc.clean_subtitles_decline_reason(state_row_for(p)))
         if reason:
             raise HTTPException(409, reason)
     elif mode != "process":
@@ -534,14 +535,23 @@ async def reset_movie(request: Request, _: bool = Depends(auth)):
     body = await request.json(); p = safe_media_path(str(body.get("path", ""))); reset_one(p); return {"ok": True}
 
 
-def queue_clean_subtitles(paths: list[Path]) -> int:
-    """Queue one subtitles-only ``clean-subtitles`` job per path; refuse all (409) when unavailable."""
+def queue_clean_subtitles(paths: list[Path]) -> dict:
+    """Queue one subtitles-only ``clean-subtitles`` job per path; refuse all (409) when unavailable.
+
+    Titles the job would decline (awaiting review) are skipped: ``{"count", "skipped": [{path, reason}]}``.
+    """
     reason = pc.clean_subtitle_unavailable_reason(pc.load_config(CONFIG))
     if reason:
         raise HTTPException(409, reason)
+    count, skipped = 0, []
     for p in paths:
+        declined = pc.clean_subtitles_decline_reason(state_row_for(p))
+        if declined:
+            skipped.append({"path": str(p), "reason": declined})
+            continue
         queue_process(p, mode=pc.CLEAN_SUBTITLES_MODE)
-    return len(paths)
+        count += 1
+    return {"count": count, "skipped": skipped}
 
 
 def run_bulk_action(action: str, paths: list[Path]) -> dict:
@@ -550,7 +560,7 @@ def run_bulk_action(action: str, paths: list[Path]) -> dict:
     elif action == "reset":
         for p in paths: reset_one(p)
     elif action == "clean-subtitles":
-        queue_clean_subtitles(paths)
+        return {"ok": True, "action": action, **queue_clean_subtitles(paths)}
     else: raise HTTPException(400, "Unknown bulk action")
     return {"ok": True, "count": len(paths), "action": action}
 
@@ -598,7 +608,7 @@ def queue_clean_subtitle_backfill(confirm: bool) -> dict:
         raise HTTPException(400, "Confirm the backfill before queueing CLEAN subtitle jobs")
     cfg = pc.load_config(CONFIG)
     paths = [Path(p) for p in clean_subtitle_backfill_candidates(_clean_subtitle_backfill_history(cfg))]
-    return {"ok": True, "count": queue_clean_subtitles(paths)}
+    return {"ok": True, **queue_clean_subtitles(paths)}
 
 
 @app.get("/api/clean-subtitles/backfill")
