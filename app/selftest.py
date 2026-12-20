@@ -140,8 +140,11 @@ def clean_subtitle_mask_tests(matcher):
 
 
 def _make_media(path, srt_text=None, clean_audio=False, existing_clean_srt=None):
-    """Synthesize a small media file: video, English audio, optional CLEAN audio and English text subtitle."""
+    """Synthesize a small media file: video, English audio, optional CLEAN audio and English text subtitle.
+
+    .mp4/.m4v paths get mov_text subtitles and handler names, like real MP4 files."""
     td = path.parent
+    mp4 = path.suffix.lower() in ('.mp4', '.m4v')
     cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y',
            '-f', 'lavfi', '-i', 'color=c=black:s=64x64:r=10:d=13',
            '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo']
@@ -162,8 +165,14 @@ def _make_media(path, srt_text=None, clean_audio=False, existing_clean_srt=None)
         cmd += ['-i', str(sp)]
         maps += ['-map', f'{n_in}:s']
         meta += [f'-metadata:s:s:{sub_rel}', f'title={title}', f'-metadata:s:s:{sub_rel}', 'language=eng']
+        if mp4:
+            meta += [f'-metadata:s:s:{sub_rel}', f'handler_name={title}']
         n_in += 1; sub_rel += 1
-    cmd += maps + meta + ['-t', '13', '-c:v', 'mpeg4', '-c:a', 'aac', '-c:s', 'srt', str(path)]
+    if mp4:
+        meta += ['-metadata:s:a:0', 'handler_name=English']
+        if clean_audio:
+            meta += ['-metadata:s:a:1', 'handler_name=English - CLEAN']
+    cmd += maps + meta + ['-t', '13', '-c:v', 'mpeg4', '-c:a', 'aac', '-c:s', 'mov_text' if mp4 else 'srt', str(path)]
     subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
@@ -412,6 +421,81 @@ def pipeline_clean_subtitle_tests(matcher):
         assert off2.read_bytes() == before
     assert pc.SUBTITLE_ONLY_STATUS in pc.PLEX_REFRESH_STATUSES
     print('Full pipeline CLEAN subtitle (audio+subs, subtitle-only, untouched, dry run, off): PASS')
+
+
+def _track_name(st):
+    tags = st.get('tags') or {}
+    return tags.get('title') or tags.get('handler_name')
+
+
+def clean_subtitles_mp4_job_tests(matcher):
+    """Subtitles-only job end to end on synthetic MP4/M4V files (mov_text + handler name)."""
+    with tempfile.TemporaryDirectory(prefix='censorarr-clean-subs-mp4-') as td, mock.patch.object(pc, 'update_heartbeat'):
+        td = Path(td)
+        cfg = _clean_subtitle_cfg(td)
+        for name in ('Movie.mp4', 'Movie.m4v'):
+            movie = td / name
+            _make_media(movie, srt_text=SRT_WITH_PROFANITY, clean_audio=True)
+            original_cues = _extract_sub_texts(movie, 0)
+            src_audio = _streams(pc.ffprobe(movie), 'audio')
+
+            for run in (1, 2):  # the second run replaces the clean subtitle and never reads it as the source
+                source_index = [st['index'] for st in _streams(pc.ffprobe(movie), 'subtitle') if _track_name(st) == 'English']
+                result = pc.clean_subtitles_file(movie, cfg, matcher)
+                assert result['status'] == 'clean-subtitles-applied' and result['masks'] == 5, (name, run, result)
+                probe = pc.ffprobe(movie)
+                subs = _streams(probe, 'subtitle')
+                assert [st.get('codec_name') for st in subs] == ['mov_text', 'mov_text'], (name, run, subs)
+                assert [_track_name(st) for st in subs] == ['English - CLEAN', 'English'], (name, run, subs)
+                clean = subs[0]
+                tags = clean.get('tags') or {}
+                assert tags.get('handler_name') == 'English - CLEAN', (name, run, clean)
+                assert tags.get('language') == 'eng', (name, run, clean)
+                assert not (clean.get('disposition') or {}).get('default'), (name, run, clean)
+                assert not (clean.get('disposition') or {}).get('forced'), (name, run, clean)
+                assert len(sa.find_clean_subtitle_streams(probe, cfg)) == 1, (name, run)
+                assert _extract_sub_texts(movie, 0) == EXPECTED_CLEAN_CUES, (name, run)
+                assert _extract_sub_texts(movie, 1) == original_cues, (name, run)
+                out_audio = _streams(probe, 'audio')
+                assert [_track_name(a) for a in out_audio] == ['English', 'English - CLEAN'], (name, run, out_audio)
+                assert [a.get('channels') for a in out_audio] == [a.get('channels') for a in src_audio], out_audio
+                assert len(_streams(probe, 'video')) == 1
+                # The clean subtitle is never offered as a source on later runs.
+                sources = sa.list_sources(movie, probe, cfg)
+                assert [x.get('global_index') for x in sources] == [subs[1]['index']], (name, run, sources)
+                report = json.loads(pc.report_json_from_txt(result['report']).read_text(encoding='utf-8'))
+                assert [report['clean_subtitle']['source']['global_index']] == source_index, (source_index, report['clean_subtitle']['source'])
+
+        # An existing clean subtitle (recognized by handler name) placed elsewhere is replaced, not duplicated.
+        other = td / 'Other.mp4'
+        _make_media(other, srt_text=SRT_WITH_PROFANITY, existing_clean_srt='1\n00:00:01,000 --> 00:00:02,000\nstale\n\n')
+        result = pc.clean_subtitles_file(other, cfg, matcher)
+        assert result['status'] == 'clean-subtitles-applied', result
+        subs = _streams(pc.ffprobe(other), 'subtitle')
+        assert [_track_name(st) for st in subs] == ['English - CLEAN', 'English'], subs
+        assert _extract_sub_texts(other, 0) == EXPECTED_CLEAN_CUES
+        # MP4 always enables one subtitle track; it stays with the original, not the clean subtitle.
+        assert [bool((st.get('disposition') or {}).get('default')) for st in subs] == [False, True], subs
+
+        # External SRT beside an MP4 without embedded subtitles: the clean subtitle is the only
+        # subtitle track, which the MP4 muxer necessarily marks enabled (reported as default).
+        ext = td / 'External.mp4'
+        _make_media(ext)
+        (td / 'External.en.srt').write_text(SRT_WITH_PROFANITY, encoding='utf-8')
+        result = pc.clean_subtitles_file(ext, cfg, matcher)
+        assert result['status'] == 'clean-subtitles-applied' and result['masks'] == 5, result
+        subs = _streams(pc.ffprobe(ext), 'subtitle')
+        assert [_track_name(st) for st in subs] == ['English - CLEAN'] and subs[0].get('codec_name') == 'mov_text', subs
+        assert _extract_sub_texts(ext, 0) == EXPECTED_CLEAN_CUES
+
+        # Dry run leaves the MP4 byte-identical.
+        dry = td / 'Dry.mp4'
+        _make_media(dry, srt_text=SRT_WITH_PROFANITY)
+        before = dry.read_bytes()
+        result = pc.clean_subtitles_file(dry, _clean_subtitle_cfg(td, dry_run=True), matcher)
+        assert result['status'] == 'dry-run' and result['masks'] == 5, result
+        assert dry.read_bytes() == before
+    print('Subtitles-only CLEAN subtitle job end to end (MP4/M4V mov_text): PASS')
 
 
 def clean_subtitles_state_tests():
@@ -759,6 +843,7 @@ def main():
     clean_subtitle_mask_tests(matcher)
     clean_subtitle_config_tests()
     clean_subtitles_job_tests(matcher)
+    clean_subtitles_mp4_job_tests(matcher)
     clean_subtitles_state_tests()
     pipeline_clean_subtitle_tests(matcher)
     mp4_clean_track_metadata_tests()

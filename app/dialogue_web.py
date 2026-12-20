@@ -339,6 +339,9 @@ def install(app, core) -> None:
         clean_subtitles = core.STATIC / "ui-clean-subtitles.js"
         if clean_subtitles.is_file():
             content += "\n\n/* Per-file Clean subtitles action */\n" + clean_subtitles.read_text(encoding="utf-8")
+        clean_subtitles_backfill = core.STATIC / "ui-clean-subtitles-backfill.js"
+        if clean_subtitles_backfill.is_file():
+            content += "\n\n/* Bulk Clean subtitles action and library backfill */\n" + clean_subtitles_backfill.read_text(encoding="utf-8")
         content += (
             "\n\n/* Isolated Setup Wizard loader. The wizard is a separate script request so a "
             "wizard parse/runtime error cannot prevent the main Censorarr UI bundle from loading. */\n"
