@@ -243,7 +243,7 @@ class WorkerSupervisor:
                     break
         # A stopped subtitles-only job must not mark the title cancelled for automatic
         # scanning or overwrite its CLEAN audio result; only its subtitle record changes.
-        subtitles_only = stopped_mode == "clean-subtitles"  # pc.CLEAN_SUBTITLES_MODE
+        subtitles_only = stopped_mode == pc.CLEAN_SUBTITLES_MODE
 
         p = Path(current)
         if p.exists() and not subtitles_only:
@@ -339,13 +339,13 @@ def status(_: bool = Depends(auth)):
             media_kind = "movie"
         bucket = counts_by_type.setdefault(media_kind, {})
         bucket[st] = bucket.get(st, 0) + 1
-        if st in {"applied", "no-detections", "subtitle-only-clean"} and rec.get("processing_seconds"):
+        if (st == "applied" or st in pc.NO_PROFANITY_STATUSES) and rec.get("processing_seconds"):
             durations.append(float(rec["processing_seconds"]))
     avg = sum(durations[-20:]) / len(durations[-20:]) if durations else None
     library_total = int(inv.get("total", 0) or 0)
     # Approximate the whole-library backlog, not just the explicit manual queue. State has one row per movie
     # once Censorarr has touched it; anything not terminal is still work/attention outstanding.
-    terminal_statuses = {"applied", "no-detections", "subtitle-only-clean", "clean-exists", "skipped-rating", "review-skipped"}
+    terminal_statuses = {"applied", "clean-exists", "skipped-rating", "review-skipped", *pc.NO_PROFANITY_STATUSES}
     terminal_count = sum(1 for rec in current_files.values() if _normalize_media_status(rec.get("status")) in terminal_statuses)
     unfinished_library = max(0, library_total - terminal_count) if library_total else 0
     explicit_backlog = (len(q) if isinstance(q, list) else 0) + len(waits if isinstance(waits, dict) else {}) + counts.get("waiting-rating", 0)
@@ -559,7 +559,7 @@ def run_bulk_action(action: str, paths: list[Path]) -> dict:
         for p in paths: queue_process(p)
     elif action == "reset":
         for p in paths: reset_one(p)
-    elif action == "clean-subtitles":
+    elif action == pc.CLEAN_SUBTITLES_MODE:
         return {"ok": True, "action": action, **queue_clean_subtitles(paths)}
     else: raise HTTPException(400, "Unknown bulk action")
     return {"ok": True, "count": len(paths), "action": action}
@@ -572,19 +572,19 @@ async def bulk(request: Request, _: bool = Depends(auth)):
     return run_bulk_action(action, paths)
 
 
-# --- CLEAN subtitle library backfill (ticket #7) ---------------------------------------
+# --- CLEAN subtitle library backfill ---------------------------------------------------
 # "Processed" = any final result of a normal run, including "no detections".
 
 
 def clean_subtitle_backfill_candidates(history: dict) -> list[str]:
     """Paths of processed titles whose state does not record an embedded CLEAN subtitle."""
-    processed = {"applied", "dialogue-applied", "clean-exists", "skipped-clean-exists", "no-detections"}
+    processed = {"applied", "dialogue-applied", "clean-exists", "skipped-clean-exists", *pc.NO_PROFANITY_STATUSES}
     out = []
     for path, rec in (history or {}).items():
         if not isinstance(rec, dict) or str(rec.get("status") or "") not in processed:
             continue
         sub = rec.get("clean_subtitle")
-        if isinstance(sub, dict) and sub.get("status") == "clean-subtitles-applied":
+        if isinstance(sub, dict) and sub.get("status") == pc.CLEAN_SUBTITLES_APPLIED_STATUS:
             continue
         out.append(str(path))
     return out
@@ -1542,7 +1542,7 @@ def _filesystem_series_items(cfg: dict, history_files: dict) -> list[dict]:
         title, year = _pretty_media_name(show_root.name)
         recs = [_state_for_path(history_files, str(x)) for x in files]
         cleaned = sum(1 for rec in recs if _normalize_media_status(rec.get("status")) in clean_terminal)
-        no_prof = sum(1 for rec in recs if _normalize_media_status(rec.get("status")) in {"no-detections", "subtitle-only-clean"})
+        no_prof = sum(1 for rec in recs if _normalize_media_status(rec.get("status")) in pc.NO_PROFANITY_STATUSES)
         failed = sum(1 for rec in recs if _normalize_media_status(rec.get("status")) in {"error", "cancelled"})
         touched = sum(1 for rec in recs if rec.get("status"))
         items.append({
@@ -1616,7 +1616,7 @@ def _filesystem_series_detail(cfg: dict, history_files: dict, item_id: int) -> d
         })
     episodes.sort(key=lambda ep: (ep.get("season") if ep.get("season") is not None else 9999, ep.get("episode") if ep.get("episode") is not None else 9999, str(ep.get("title", "")).lower()))
     cleaned = sum(1 for ep in episodes if ep["censorarr_status"] in {"applied", "clean-exists", "skipped-clean-exists"})
-    no_prof = sum(1 for ep in episodes if ep["censorarr_status"] in {"no-detections", "subtitle-only-clean"})
+    no_prof = sum(1 for ep in episodes if ep["censorarr_status"] in pc.NO_PROFANITY_STATUSES)
     failed = sum(1 for ep in episodes if ep["censorarr_status"] in {"error", "cancelled"})
     return {
         "kind": "series", **item, "runtime": None, "certification": "", "genres": [], "network": "",
@@ -1739,7 +1739,7 @@ def media_catalog(kind: str = Query("movies", pattern="^(movies|series)$"), forc
                 related = _records_under_root(history_files, root)
                 clean_terminal = {"applied", "clean-exists", "skipped-clean-exists"}
                 cleaned = sum(1 for rec in related if _normalize_media_status(rec.get("status")) in clean_terminal)
-                no_profanity = sum(1 for rec in related if _normalize_media_status(rec.get("status")) in {"no-detections", "subtitle-only-clean"})
+                no_profanity = sum(1 for rec in related if _normalize_media_status(rec.get("status")) in pc.NO_PROFANITY_STATUSES)
                 failed = sum(1 for rec in related if _normalize_media_status(rec.get("status")) in {"error", "cancelled"})
                 stats = x.get("statistics") or {}
                 sid = x.get("id")
@@ -1834,7 +1834,7 @@ def media_detail(kind: str = Query(..., pattern="^(movie|series)$"), id: int = Q
                 })
             stats = x.get("statistics") or {}
             cleaned = sum(1 for ep in episodes if ep["censorarr_status"] in {"applied", "clean-exists", "skipped-clean-exists"})
-            no_prof = sum(1 for ep in episodes if ep["censorarr_status"] in {"no-detections", "subtitle-only-clean"})
+            no_prof = sum(1 for ep in episodes if ep["censorarr_status"] in pc.NO_PROFANITY_STATUSES)
             failed = sum(1 for ep in episodes if ep["censorarr_status"] in {"error", "cancelled"})
             return {
                 "kind": "series", "source": "sonarr", "id": id, "title": x.get("title") or "Untitled", "year": x.get("year"),

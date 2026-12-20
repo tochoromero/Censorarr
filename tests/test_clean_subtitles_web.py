@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from test_worker_controls import extract
+from test_worker_controls import PC_CONSTANTS, extract
 
 
 class FakeHTTPException(Exception):
@@ -32,10 +32,9 @@ class QueueMediaJobTests(unittest.TestCase):
         ns = extract("queue_media_job", variables={
             "HTTPException": FakeHTTPException,
             "CONFIG": Path("config.yaml"),
-            "pc": SimpleNamespace(load_config=lambda _p: {}, clean_subtitle_unavailable_reason=lambda _cfg: reason,
+            "pc": SimpleNamespace(**PC_CONSTANTS, load_config=lambda _p: {}, clean_subtitle_unavailable_reason=lambda _cfg: reason,
                                   clean_subtitles_decline_reason=lambda e: "Title is awaiting review"
-                                  if (e or {}).get("status") == "awaiting-review" else None,
-                                  CLEAN_SUBTITLES_MODE="clean-subtitles"),
+                                  if (e or {}).get("status") == "awaiting-review" else None),
             "state_row_for": lambda p: (rows or {}).get(str(p), {}),
             "queue_process": lambda p, mode="process": queued.append((p, mode)) or {"path": str(p), "mode": mode},
         })
@@ -90,7 +89,7 @@ class StopCleanSubtitlesJobTests(unittest.TestCase):
                 "CANCELLED": root / "cancelled.json", "STATE": root / "state.json",
                 "CONFIG": root / "config.yaml", "VERSION": "test",
                 "read_json": read_json, "write_json": write_json,
-                "pc": SimpleNamespace(load_config=lambda _: {}, fingerprint=lambda _: "fp"),
+                "pc": SimpleNamespace(**PC_CONSTANTS, load_config=lambda _: {}, fingerprint=lambda _: "fp"),
                 "remote_asr": SimpleNamespace(enabled=lambda _: False),
             }
             write_json(files["HEARTBEAT"], {"current": str(movie), "status": "remuxing"})

@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from test_worker_controls import extract
+from test_worker_controls import PC_CONSTANTS, extract
 
 
 class FakeHTTPException(Exception):
@@ -20,8 +20,8 @@ def _decline(entry):
 
 
 def _pc(reason=None):
-    return SimpleNamespace(load_config=lambda _p: {}, clean_subtitle_unavailable_reason=lambda _cfg: reason,
-                           clean_subtitles_decline_reason=_decline, CLEAN_SUBTITLES_MODE="clean-subtitles")
+    return SimpleNamespace(**PC_CONSTANTS, load_config=lambda _p: {}, clean_subtitle_unavailable_reason=lambda _cfg: reason,
+                           clean_subtitles_decline_reason=_decline)
 
 
 class BulkCleanSubtitlesTests(unittest.TestCase):
@@ -87,13 +87,16 @@ HISTORY = {
 
 class BackfillCandidateTests(unittest.TestCase):
     def setUp(self):
-        self.candidates = extract("clean_subtitle_backfill_candidates")["clean_subtitle_backfill_candidates"]
+        self.candidates = extract("clean_subtitle_backfill_candidates", variables={"pc": _pc()})["clean_subtitle_backfill_candidates"]
 
     def test_counts_processed_titles_without_a_clean_subtitle_including_no_detections(self):
         self.assertEqual(sorted(self.candidates(HISTORY)), [
             "/media/Applied.mkv", "/media/Cancelled.mkv", "/media/CleanExists.mkv",
             "/media/Dialogue.mkv", "/media/NoDetections.mkv", "/media/NoSource.mkv",
         ])
+
+    def test_subtitle_only_clean_without_a_recorded_subtitle_counts_as_processed(self):
+        self.assertEqual(self.candidates({"/m/S.mkv": {"status": "subtitle-only-clean"}}), ["/m/S.mkv"])
 
     def test_legacy_clean_exists_status_counts_as_processed(self):
         self.assertEqual(self.candidates({"/m/Old.mkv": {"status": "skipped-clean-exists"}}), ["/m/Old.mkv"])

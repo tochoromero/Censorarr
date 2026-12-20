@@ -1939,6 +1939,8 @@ def process_file(path: Path, cfg: dict, model: WhisperModel, matcher: ProfanityM
 REMUX_CLEAN_AUDIO = "clean-audio"
 REMUX_SUBTITLE_ONLY = "subtitle-only"
 SUBTITLE_ONLY_STATUS = "subtitle-only-clean"
+# Final results where profanity analysis found nothing to mute in the audio.
+NO_PROFANITY_STATUSES = frozenset({"no-detections", SUBTITLE_ONLY_STATUS})
 
 
 def clean_remux_kind(ranges: list[tuple[float, float]], clean_sub: "CleanSubtitle | None") -> str | None:
@@ -2157,6 +2159,7 @@ def replace_with_output(path: Path, temp_out: Path, cfg: dict) -> None:
 
 CLEAN_SUBTITLES_MODE = "clean-subtitles"
 CLEAN_SUBTITLES_APPLIED_STATUS = "clean-subtitles-applied"
+NO_SUBTITLE_SOURCE_STATUS = "no-subtitle-source"
 CLEAN_SUBTITLES_REPORT_SUFFIX = "-clean-subtitles"
 
 
@@ -2191,7 +2194,7 @@ def clean_subtitles_file(path: Path, cfg: dict, matcher: ProfanityMatcher) -> di
         if clean.srt_path is None:
             logging.info("No usable text subtitle for a CLEAN subtitle: %s", path)
             update_heartbeat("completed", str(path), progress=100, clean_subtitles=True)
-            return {"status": "no-subtitle-source", "report": str(report), "masks": 0}
+            return {"status": NO_SUBTITLE_SOURCE_STATUS, "report": str(report), "masks": 0}
         if dry_run:
             logging.info("DRY RUN: %d subtitle masks planned; media file was not modified", n)
             update_heartbeat("completed", str(path), progress=100, clean_subtitles=True, dry_run=True)
@@ -2214,7 +2217,7 @@ def clean_subtitles_file(path: Path, cfg: dict, matcher: ProfanityMatcher) -> di
         replace_with_output(path, temp_out, cfg)
         logging.info("SUCCESS: added/replaced CLEAN subtitle (%d masks): %s", n, path)
         update_heartbeat("completed", str(path), progress=100, clean_subtitles=True, masks=n)
-        return {"status": "clean-subtitles-applied", "report": str(report), "masks": n}
+        return {"status": CLEAN_SUBTITLES_APPLIED_STATUS, "report": str(report), "masks": n}
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
         try:
@@ -2512,7 +2515,7 @@ def subtitle_gate(path: Path, probe: dict, cfg: dict, fp: str) -> tuple[str, dic
 
 
 # Completion statuses where the media file itself changed and Plex should refresh it.
-PLEX_REFRESH_STATUSES = {"applied", "clean-subtitles-applied", SUBTITLE_ONLY_STATUS}
+PLEX_REFRESH_STATUSES = {"applied", CLEAN_SUBTITLES_APPLIED_STATUS, SUBTITLE_ONLY_STATUS}
 
 
 def after_success(path: Path, cfg: dict, status: str, rating: str | None, report: str | None) -> None:
@@ -2755,7 +2758,7 @@ def daemon(cfg: dict, args: argparse.Namespace) -> None:
             state["files"][key] = record_clean_subtitles_state(old, record, old_fp=old_fp, new_fp=new_fp,
                                                                media_type=media_type_for(p, cfg))
             state_save(state_path, state)
-            if status == "clean-subtitles-applied":
+            if status == CLEAN_SUBTITLES_APPLIED_STATUS:
                 marker_refresh_after_clean_subtitles(p, cfg, old_fp, record)
                 after_success(p, cfg, status, (old or {}).get("rating"), result.get("report"))
         except Exception as exc:
