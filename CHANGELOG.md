@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased — CLEAN subtitles
+
+- Added an optional CLEAN subtitle track (off by default). When enabled, Censorarr masks every profanity match in the English text subtitle Subtitle Assist picked and embeds it as an `English - CLEAN` subtitle track. Original subtitle tracks and subtitle files are never changed.
+- The CLEAN subtitle uses the same dictionary, severity threshold, overrides, custom words and user exceptions as the CLEAN audio. Mask styles: asterisks (default), first letter kept, or word removed.
+- New `clean_subtitle` config section and Settings controls (title, language tag, mask style, default flag, placement before original subtitles). Requires Subtitle Assist; controls are disabled with a hint when it is off.
+- Normal processing adds the CLEAN subtitle in the same remux as the CLEAN audio. A title with no audio detections but profanity in its subtitle is remuxed with only the CLEAN subtitle and reported with the new `subtitle-only-clean` status.
+- Approving a review now also adds the CLEAN subtitle; review choices still apply to audio detections only.
+- New subtitles-only job that adds or replaces the CLEAN subtitle without transcription, keeping the existing CLEAN audio as-is. Start it per title (Clean subtitles), for a Library selection (Clean subtitles selected), or for the whole processed library from Settings (with a count and confirmation). Titles with no usable subtitle finish as `no-subtitle-source`; titles awaiting review are left for the review.
+- MP4/M4V files get the CLEAN subtitle as `mov_text` with a matching handler name; MKV files get SRT.
+- Output validation checks for exactly one CLEAN subtitle and that every original subtitle track is kept.
+- New wiki page: CLEAN Subtitles.
+
 ## Unreleased — native Windows and shared worker fixes
 
 - Stop Current now removes the active manual queue entry before restarting the worker; stopped jobs should not immediately be picked up again (issue #9).
